@@ -202,6 +202,7 @@ export class CodexAdapter implements AgentAdapter {
       ...cacheResult.agents,
       ...directResult.agents,
       ...legacyResult.agents,
+      ...mappingResult.ephemeral.map((processInfo) => this.mapper.mapProcessOnlyAgent(processInfo)),
       ...directResult.fallback.map((processInfo) => this.mapper.mapProcessOnlyAgent(processInfo)),
       ...unmatchedProcesses.map((processInfo) => this.mapper.mapProcessOnlyAgent(processInfo)),
     ];
@@ -249,8 +250,10 @@ export class CodexAdapter implements AgentAdapter {
     });
   }
 
-  private mapSessionMappingMatches(processes: ProcessInfo[]): MappedAgentResult {
-    const { matches, fallback } = this.createSessionMapping().match(processes);
+  private mapSessionMappingMatches(
+    processes: ProcessInfo[],
+  ): MappedAgentResult & { ephemeral: ProcessInfo[] } {
+    const { matches, fallback, ephemeral } = this.createSessionMapping().match(processes);
     const agents: AgentInfo[] = [];
 
     for (const match of matches) {
@@ -262,7 +265,7 @@ export class CodexAdapter implements AgentAdapter {
       }
     }
 
-    return { agents, fallback };
+    return { agents, fallback, ephemeral };
   }
 
   private mapRegistryCache(processes: ProcessInfo[]): MappedAgentResult {

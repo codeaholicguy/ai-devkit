@@ -9,6 +9,8 @@ export interface CodexSessionMappingOptions {
   sessionsDir?: string;
 }
 
+export const EPHEMERAL_SESSION_MARKER = "ephemeral";
+
 export interface CodexSessionMappingMatch {
   process: ProcessInfo;
   filePath: string;
@@ -17,6 +19,7 @@ export interface CodexSessionMappingMatch {
 export interface CodexSessionMappingResult {
   matches: CodexSessionMappingMatch[];
   fallback: ProcessInfo[];
+  ephemeral: ProcessInfo[];
 }
 
 export class CodexSessionMapping {
@@ -31,13 +34,18 @@ export class CodexSessionMapping {
 
   match(processes: ProcessInfo[]): CodexSessionMappingResult {
     const mapping = this.read();
-    if (mapping.size === 0) return { matches: [], fallback: processes };
+    if (mapping.size === 0) return { matches: [], fallback: processes, ephemeral: [] };
 
     const matches: CodexSessionMappingMatch[] = [];
     const fallback: ProcessInfo[] = [];
+    const ephemeral: ProcessInfo[] = [];
 
     for (const processInfo of processes) {
       const filePath = mapping.get(processInfo.pid);
+      if (filePath === EPHEMERAL_SESSION_MARKER) {
+        ephemeral.push(processInfo);
+        continue;
+      }
       if (!filePath || !this.isTrustedSessionPath(filePath) || !fs.existsSync(filePath)) {
         fallback.push(processInfo);
         continue;
@@ -46,7 +54,7 @@ export class CodexSessionMapping {
       matches.push({ process: processInfo, filePath });
     }
 
-    return { matches, fallback };
+    return { matches, fallback, ephemeral };
   }
 
   private read(): Map<number, string> {
