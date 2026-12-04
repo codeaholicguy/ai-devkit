@@ -31,6 +31,7 @@ describe("CodexSessionMapping", () => {
     expect(createMapping().match([processInfo])).toEqual({
       matches: [{ process: processInfo, filePath: sessionFile }],
       fallback: [],
+      ephemeral: [],
     });
   });
 
@@ -48,12 +49,25 @@ describe("CodexSessionMapping", () => {
     expect(createMapping().match([processInfo])).toEqual({
       matches: [],
       fallback: [processInfo],
+      ephemeral: [],
     });
 
     fs.writeFileSync(mappingPath, "{not-json");
     expect(createMapping().match([processInfo])).toEqual({
       matches: [],
       fallback: [processInfo],
+      ephemeral: [],
+    });
+  });
+
+  it("treats ephemeral mapping entries as authoritative and excludes them from fallback", () => {
+    fs.mkdirSync(path.dirname(mappingPath), { recursive: true });
+    fs.writeFileSync(mappingPath, JSON.stringify({ 5151: "ephemeral" }));
+
+    expect(createMapping().match([processInfo])).toEqual({
+      matches: [],
+      fallback: [],
+      ephemeral: [processInfo],
     });
   });
 
