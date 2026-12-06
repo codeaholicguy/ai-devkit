@@ -22,6 +22,8 @@ fn is_pi_executable(command: &str) -> bool {
     })
 }
 
+const EPHEMERAL_SESSION_MARKER: &str = "ephemeral";
+
 /// `~/.pi/agent/sessions.json` — pid→session filePath written when the CLI
 /// launches managed pi sessions.
 struct SessionTracker {
@@ -33,22 +35,30 @@ impl SessionTracker {
     fn match_processes<'a>(
         &self,
         processes: &[&'a AgentProc],
-    ) -> (Vec<(&'a AgentProc, String)>, Vec<&'a AgentProc>) {
+    ) -> (
+        Vec<(&'a AgentProc, String)>,
+        Vec<&'a AgentProc>,
+        Vec<&'a AgentProc>,
+    ) {
         let tracker = self.read();
         let mut matches = Vec::new();
+        let mut ephemeral = Vec::new();
         let mut fallback = Vec::new();
         if tracker.is_empty() {
-            return (matches, processes.to_vec());
+            return (matches, ephemeral, processes.to_vec());
         }
         for &proc in processes {
             match tracker.get(&proc.pid) {
+                Some(file_path) if file_path == EPHEMERAL_SESSION_MARKER => {
+                    ephemeral.push(proc);
+                }
                 Some(file_path) if self.is_trusted(file_path) && Path::new(file_path).exists() => {
                     matches.push((proc, file_path.clone()));
                 }
                 _ => fallback.push(proc),
             }
         }
-        (matches, fallback)
+        (matches, ephemeral, fallback)
     }
 
     fn read(&self) -> HashMap<i64, String> {
@@ -202,7 +212,8 @@ impl HarnessAdapter for PiAdapter {
             tracker_path: self.home.join(".pi").join("agent").join("sessions.json"),
             sessions_dir: self.sessions_dir.clone(),
         };
-        let (tracker_matches, tracker_fallback) = tracker.match_processes(&procs);
+        let (tracker_matches, tracker_ephemeral, tracker_fallback) =
+            tracker.match_processes(&procs);
         let (tracker_agents, tracker_parse_fail, _) =
             self.map_file_matches(&tracker_matches, ctx.now);
         agents.extend(tracker_agents);
@@ -235,7 +246,16 @@ impl HarnessAdapter for PiAdapter {
         let (legacy_agents, _, legacy_matched) = self.map_file_matches(&legacy_pairs, ctx.now);
         agents.extend(legacy_agents);
 
-        // 4. process-only for locator survivors not legacy-matched
+        // 4. process-only for ephemeral tracker matches and locator survivors not legacy-matched
+        for &proc in &tracker_ephemeral {
+            agents.push(shared::process_only_agent(
+                "pi",
+                proc,
+                "Pi process running",
+                None,
+                ctx.now,
+            ));
+        }
         for &proc in &locator_fallback {
             if legacy_matched.contains(&proc.pid) {
                 continue;
@@ -327,6 +347,61 @@ mod tests {
             out[0].session_file_path.as_deref(),
             Some(fresh.to_string_lossy().as_ref())
         );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn ephemeral_tracker_entry_skips_stale_registry_and_session_scan() {
+        let home = std::env::temp_dir().join(format!("aidk-pi-ephemeral-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let dir = home.join(".pi/agent/sessions/--repo--");
+        let stale = dir.join("stale.jsonl");
+        write(
+            &stale,
+            &format!(
+                "{}\n{}\n",
+                serde_json::json!({"type":"session","id":"sess-old","timestamp":"2026-11-12T09:00:00.000Z","cwd":"/repo"}),
+                serde_json::json!({"type":"message","timestamp":"2026-11-12T09:00:01.000Z","message":{"role":"user","content":"old session"}}),
+            ),
+        );
+        write(
+            &home.join(".pi/agent/sessions.json"),
+            &serde_json::json!({"4242": EPHEMERAL_SESSION_MARKER}).to_string(),
+        );
+        let db = home.join(".ai-devkit/agents.db");
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE agents (type TEXT NOT NULL, pid INTEGER NOT NULL, name TEXT NOT NULL,
+                session_file_path TEXT NOT NULL DEFAULT '', started_at TEXT NOT NULL DEFAULT '');",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO agents (type,pid,name,session_file_path) VALUES ('pi',4242,'pi-a',?1)",
+            [stale.to_string_lossy()],
+        )
+        .unwrap();
+        drop(conn);
+
+        let procs = vec![AgentProc {
+            pid: 4242,
+            ppid: Some(1),
+            tty: None,
+            command: Some("pi --no-session".into()),
+            cwd: Some("/repo".into()),
+            session_file: None,
+            start_time_ms: None,
+        }];
+        let adapter = PiAdapter::new(&home);
+        let out = adapter.detect(&SweepContext {
+            processes: &procs,
+            now: 0,
+            home: &home,
+        });
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].pid, 4242);
+        assert_eq!(out[0].session_id, "pid-4242");
+        assert_eq!(out[0].session_file_path, None);
         let _ = std::fs::remove_dir_all(&home);
     }
 
