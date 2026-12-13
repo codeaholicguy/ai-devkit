@@ -542,6 +542,55 @@ describe("CodexAdapter", () => {
     expect(mockedMatchProcessesToSessions).not.toHaveBeenCalled();
   });
 
+  it("treats an ephemeral hook mapping entry as authoritative and skips stale registry and fallback", async () => {
+    const registry = new AgentRegistry(path.join(tmpHome, "agents.json"));
+    const staleSession = path.join(tmpHome, "stale-ephemeral.jsonl");
+    fs.writeFileSync(
+      staleSession,
+      [
+        JSON.stringify({
+          type: "session_meta",
+          payload: { id: "stale", timestamp: new Date().toISOString(), cwd: "/repo-stale" },
+        }),
+        JSON.stringify({
+          type: "event",
+          timestamp: new Date().toISOString(),
+          payload: { type: "agent_message", message: "stale" },
+        }),
+      ].join("\n"),
+    );
+    registry.register(registryEntry({ sessionFilePath: staleSession }));
+
+    const mappedAdapter = new CodexAdapter(registry);
+    fs.mkdirSync(path.join(tmpHome, ".codex", "ai-devkit"), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpHome, ".codex", "ai-devkit", "sessions.json"),
+      JSON.stringify({ 100: "ephemeral" }),
+    );
+
+    mockedListAgentProcesses.mockReturnValue([
+      {
+        pid: 100,
+        command: "codex --ephemeral",
+        cwd: "/repo-current",
+        tty: "ttys001",
+        startTime: new Date(),
+      },
+    ]);
+
+    const agents = await mappedAdapter.detectAgents();
+
+    expect(agents).toHaveLength(1);
+    expect(agents[0]).toMatchObject({
+      type: "codex",
+      pid: 100,
+    });
+    expect(agents[0]?.sessionFilePath).toBeUndefined();
+    expect(agents[0]?.sessionId).toBe("pid-100");
+    expect(mockedBatchGetSessionFileBirthtimes).not.toHaveBeenCalled();
+    expect(mockedMatchProcessesToSessions).not.toHaveBeenCalled();
+  });
+
   it("uses a valid registry cache entry before scanning sessions", async () => {
     const registry = new AgentRegistry(path.join(tmpHome, "agents.json"));
     const { sessionFile } = writeSession("cached", "/repo-a", [

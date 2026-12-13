@@ -386,6 +386,52 @@ describe("PiAdapter", () => {
     );
     return filePath;
   }
+
+  it("treats an ephemeral tracker entry as authoritative and skips stale registry and fallback", async () => {
+    const staleRegistry = new AgentRegistry(path.join(tmpHome, "agents.json"));
+    const staleFile = writePiSessionWithFileName("/repo-a", "stale.jsonl", [
+      {
+        type: "session",
+        id: "stale-sess",
+        timestamp: "2026-11-12T09:00:00.000Z",
+        cwd: "/repo-a",
+      },
+      {
+        type: "message",
+        timestamp: "2026-11-12T09:00:01.000Z",
+        message: { role: "user", content: "stale prompt" },
+      },
+    ]);
+    staleRegistry.register({
+      name: "pi-100",
+      type: "pi",
+      pid: 100,
+      runtime: "tmux",
+      runtimeRef: null,
+      cwd: "/repo-a",
+      startedAt: "2026-05-30T00:00:00.000Z",
+      sessionId: "stale-sess",
+      sessionFilePath: staleFile,
+      pinned: false,
+    });
+
+    const ephemeralAdapter = new PiAdapter(staleRegistry);
+    writeTracker({ 100: "ephemeral" });
+
+    const proc = makeProcess({ pid: 100, command: "pi --no-session", cwd: "/repo-a" });
+    mockedCaptureProcessSnapshot.mockResolvedValue([proc]);
+
+    const agents = await ephemeralAdapter.detectAgents();
+
+    expect(agents).toHaveLength(1);
+    expect(agents[0]).toMatchObject({
+      type: "pi",
+      pid: 100,
+    });
+    expect(agents[0]?.sessionFilePath).toBeUndefined();
+    expect(agents[0]?.sessionId).toBe("pid-100");
+    expect(mockedMatchProcessesToSessions).not.toHaveBeenCalled();
+  });
 });
 
 function encodeProjectDir(cwd: string): string {

@@ -31,6 +31,7 @@ describe("PiSessionTracker", () => {
     expect(tracker.match([proc])).toEqual({
       matches: [{ process: proc, filePath: sessionFile }],
       fallback: [],
+      ephemeral: [],
     });
   });
 
@@ -41,6 +42,7 @@ describe("PiSessionTracker", () => {
     expect(tracker.match([proc])).toEqual({
       matches: [],
       fallback: [proc],
+      ephemeral: [],
     });
   });
 
@@ -53,6 +55,18 @@ describe("PiSessionTracker", () => {
     expect(tracker.match([proc])).toEqual({
       matches: [],
       fallback: [proc],
+      ephemeral: [],
+    });
+  });
+
+  it("treats ephemeral tracker entries as authoritative and excludes them from fallback", () => {
+    const proc = makeProcess({ pid: 505 });
+    writeTracker({ 505: "ephemeral" });
+
+    expect(tracker.match([proc])).toEqual({
+      matches: [],
+      fallback: [],
+      ephemeral: [proc],
     });
   });
 
