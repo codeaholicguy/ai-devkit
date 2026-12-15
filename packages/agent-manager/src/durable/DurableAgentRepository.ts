@@ -180,6 +180,7 @@ export class DurableAgentRepository {
                     last_result_summary = CASE WHEN state = 'running' THEN 'Previous print run was interrupted.' ELSE last_result_summary END
                     WHERE id = ? AND (state <> 'running' OR (
                         active_run_token = ? AND active_owner_started_at = ? AND active_run_started_at = ?
+                        AND active_provider_pid IS ? AND active_provider_started_at IS ?
                     ))
                 `,
           [
@@ -193,6 +194,8 @@ export class DurableAgentRepository {
             observed?.token ?? null,
             observed?.owner.startedAt ?? null,
             observed?.startedAt ?? null,
+            observed?.provider?.pid ?? null,
+            observed?.provider?.startedAt ?? null,
           ],
         );
         if (changed.changes !== 1) throw new DurableAgentBusyError(id, current.name);
@@ -318,7 +321,8 @@ export class DurableAgentRepository {
     this.assertWritable();
     const running = this.listRaw().filter((agent) => agent.state === "running" && agent.activeRun);
     for (const snapshot of running) {
-      if (this.isActive(snapshot.activeRun!)) continue;
+      const observed = snapshot.activeRun!;
+      if (this.isActive(observed)) continue;
       const completedAt = this.now().toISOString();
       this.db.execute(
         `UPDATE durable_agents SET
@@ -328,15 +332,18 @@ export class DurableAgentRepository {
                 last_result_status = 'interrupted', last_result_completed_at = ?, last_result_exit_code = NULL,
                 last_result_summary = 'Previous print run was interrupted.'
                 WHERE id = ? AND state = 'running' AND active_run_token = ?
-                    AND active_owner_started_at = ? AND active_run_started_at = ?`,
+                    AND active_owner_started_at = ? AND active_run_started_at = ?
+                    AND active_provider_pid IS ? AND active_provider_started_at IS ?`,
         [
           completedAt,
           completedAt,
           completedAt,
           snapshot.id,
-          snapshot.activeRun!.token,
-          snapshot.activeRun!.owner.startedAt,
-          snapshot.activeRun!.startedAt,
+          observed.token,
+          observed.owner.startedAt,
+          observed.startedAt,
+          observed.provider?.pid ?? null,
+          observed.provider?.startedAt ?? null,
         ],
       );
     }
