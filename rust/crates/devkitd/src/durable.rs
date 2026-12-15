@@ -83,7 +83,8 @@ impl DurableSupervisor {
         let token = a["activeRun"]["token"].as_str().unwrap().to_string();
         let profile = start_profile(a["provider"].as_str().unwrap()).unwrap();
         let sid = a["providerSessionId"].as_str();
-        let args = profile.durable_args(sid, a["sessionHealth"] == "uninitialized")?;
+        let session_health = a["sessionHealth"].as_str().unwrap();
+        let args = profile.durable_args(sid, session_health == "uninitialized")?;
         let parser = profile.durable_parser(sid)?;
         let mut child = match Command::new(profile.command)
             .args(args)
@@ -102,7 +103,7 @@ impl DurableSupervisor {
                     "failed",
                     None,
                     &format!("Failed to spawn {}: {e}", profile.command),
-                    "unknown",
+                    session_health,
                 )?;
                 return Err(anyhow::anyhow!("spawn_failed: {e}"));
             }
