@@ -32,14 +32,15 @@ impl Fixture {
             r#"#!/usr/bin/env python3
 import signal,sys,json,time
 args=sys.argv
-sid=args[args.index('--session-id')+1] if '--session-id' in args else args[args.index('--resume')+1]
+session_flag='--session-id' if '--session-id' in args else '--resume'
+sid=args[args.index(session_flag)+1]
 prompt=sys.stdin.read()
 if prompt=='block_ignore_term':
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     time.sleep(30)
 if prompt=='block': time.sleep(30)
 if prompt=='bad': print('{bad json}')
-else: print(json.dumps({'type':'result','session_id':sid,'result':'reply:'+prompt}))
+else: print(json.dumps({'type':'result','session_id':sid,'result':session_flag if prompt=='report_session_flag' else 'reply:'+prompt}))
 sys.exit(7 if prompt=='fail' else 0)
 "#,
         )
@@ -163,21 +164,33 @@ fn reused_process_identity_is_interrupted_with_unknown_exit() {
 fn spawn_failure_releases_ownership_and_records_failure() {
     let f = Fixture::new();
     let a = f.create();
-    std::fs::remove_file(f.dir.join("bin/claude")).unwrap();
-    // An isolated PATH prevents accidentally finding a real provider binary.
-    // The fixture already resolves the command to its private bin first; use
-    // an executable file with a missing interpreter instead of removing it.
-    std::fs::write(f.dir.join("bin/claude"), "#!/missing/interpreter\n").unwrap();
-    std::fs::set_permissions(
-        f.dir.join("bin/claude"),
-        std::fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
-    let failed = f.rpc("durable.send", json!({"id":a["id"],"prompt":"hello"}));
-    assert_eq!(failed["code"], "spawn_failed");
-    let done = f.rpc("durable.show", json!({"reference":a["id"]}));
-    assert_eq!(done["result"]["lastResult"]["status"], "failed");
-    assert!(done["result"]["activeRun"].is_null());
+    let stub = f.dir.join("bin/claude");
+    let working_stub = f.dir.join("bin/claude-working");
+    assert_eq!(a["sessionHealth"], "uninitialized");
+
+    for (health, expected_flag) in [("uninitialized", "--session-id"), ("healthy", "--resume")] {
+        std::fs::rename(&stub, &working_stub).unwrap();
+        // A missing interpreter makes spawn fail before a provider can run.
+        std::fs::write(&stub, "#!/missing/interpreter\n").unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let failed = f.rpc("durable.send", json!({"id":a["id"],"prompt":"hello"}));
+        assert_eq!(failed["code"], "spawn_failed");
+        let done = f.rpc("durable.show", json!({"reference":a["id"]}));
+        assert_eq!(done["result"]["lastResult"]["status"], "failed");
+        assert!(done["result"]["activeRun"].is_null());
+
+        std::fs::rename(&working_stub, &stub).unwrap();
+        let retry = f.rpc(
+            "durable.send",
+            json!({"id":a["id"],"prompt":"report_session_flag"}),
+        );
+        assert!(retry.get("error").is_none(), "{retry}");
+        let retried = f.wait(&a["id"], &retry["result"]["runId"]);
+        assert_eq!(retried["run"]["status"], "succeeded", "{retried}");
+        assert_eq!(retried["run"]["result"], expected_flag);
+        assert_eq!(done["result"]["sessionHealth"], health);
+        assert_eq!(retried["agent"]["sessionHealth"], "healthy");
+    }
 }
 #[test]
 fn invalid_provider_type_is_not_silently_defaulted() {
