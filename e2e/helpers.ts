@@ -1,4 +1,4 @@
-import { execSync, ExecSyncOptionsWithStringEncoding } from 'child_process';
+import { execSync, spawnSync } from 'child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -35,31 +35,31 @@ export interface RunResult {
   stdout: string;
   stderr: string;
   exitCode: number;
+  signal: NodeJS.Signals | null;
+  timedOut: boolean;
 }
 
 export function run(
-  args: string,
-  options: { cwd?: string; env?: Record<string, string>; input?: string } = {},
+  args: readonly string[],
+  options: { cwd?: string; env?: Record<string, string>; input?: string; timeout?: number } = {},
 ): RunResult {
-  const execOptions: ExecSyncOptionsWithStringEncoding = {
+  const result = spawnSync(process.execPath, [CLI_PATH, ...args], {
     cwd: options.cwd || process.cwd(),
     encoding: 'utf-8',
     env: { ...baseEnv(), ...options.env, NODE_NO_WARNINGS: '1' },
-    timeout: 20000,
+    timeout: options.timeout ?? 20000,
     ...(options.input !== undefined ? { input: options.input } : {}),
-  };
+  });
 
-  try {
-    const stdout = execSync(`node "${CLI_PATH}" ${args}`, execOptions);
-    return { stdout: stdout || '', stderr: '', exitCode: 0 };
-  } catch (error: unknown) {
-    const e = error as { stdout?: string; stderr?: string; status?: number };
-    return {
-      stdout: e.stdout || '',
-      stderr: e.stderr || '',
-      exitCode: e.status ?? 1
-    };
-  }
+  const timedOut = (result.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT';
+  if (result.error && !timedOut) throw result.error;
+  return {
+    stdout: result.stdout?.toString() ?? '',
+    stderr: result.stderr?.toString() ?? '',
+    exitCode: result.status ?? 1,
+    signal: result.signal,
+    timedOut,
+  };
 }
 
 export function createTempProject(): string {

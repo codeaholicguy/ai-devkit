@@ -16,13 +16,13 @@ function seedGitRepo(projectDir: string): void {
 
 describe('CLI basics', () => {
   it('should print version', () => {
-    const result = run('--version');
+    const result = run(['--version']);
     expect(result.exitCode).toBe(0);
     expect(result.stdout.trim()).toMatch(/^\d+\.\d+\.\d+$/);
   });
 
   it('should print help', () => {
-    const result = run('--help');
+    const result = run(['--help']);
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toContain('ai-devkit');
     expect(result.stdout).toContain('init');
@@ -37,7 +37,7 @@ describe('CLI basics', () => {
     const homeDir = mkdtempSync(join(tmpdir(), 'ai-devkit-setup-e2e-home-'));
 
     try {
-      const result = run('setup', { env: { HOME: homeDir } });
+      const result = run(['setup'], { env: { HOME: homeDir } });
       expect(result.exitCode).toBe(0);
       expect(result.stdout).toContain('Setup Summary');
       expect(result.stdout).toContain('codex');
@@ -54,7 +54,7 @@ describe('CLI basics', () => {
     mkdirSync(join(homeDir, '.claude'));
 
     try {
-      const result = run('setup', { env: { HOME: homeDir } });
+      const result = run(['setup'], { env: { HOME: homeDir } });
       expect(result.exitCode).toBe(0);
       const claude = JSON.parse(readFileSync(join(homeDir, '.claude.json'), 'utf-8'));
       expect(claude.mcpServers['ai-devkit-memory']).toEqual({
@@ -67,7 +67,7 @@ describe('CLI basics', () => {
   });
 
   it('should exit with error for unknown command', () => {
-    const result = run('nonexistent-command');
+    const result = run(['nonexistent-command']);
     expect(result.exitCode).not.toBe(0);
   });
 });
@@ -84,7 +84,7 @@ describe('init command', () => {
   });
 
   it('should initialize with environment and all phases', () => {
-    const result = run('init -e claude --all', { cwd: projectDir });
+    const result = run(['init', '-e', 'claude', '--all'], { cwd: projectDir });
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toContain('AI DevKit project initialized successfully!');
 
@@ -100,7 +100,7 @@ describe('init command', () => {
   });
 
   it('should initialize with specific phases', () => {
-    const result = run('init -e cursor -p requirements,design', { cwd: projectDir });
+    const result = run(['init', '-e', 'cursor', '-p', 'requirements,design'], { cwd: projectDir });
     expect(result.exitCode).toBe(0);
 
     const config = JSON.parse(readFileSync(join(projectDir, '.ai-devkit.json'), 'utf-8'));
@@ -111,20 +111,20 @@ describe('init command', () => {
   });
 
   it('should create phase template files in docs/ai', () => {
-    run('init -e claude -p requirements,planning', { cwd: projectDir });
+    run(['init', '-e', 'claude', '-p', 'requirements,planning'], { cwd: projectDir });
 
     expect(existsSync(join(projectDir, 'docs', 'ai', 'requirements', 'README.md'))).toBe(true);
     expect(existsSync(join(projectDir, 'docs', 'ai', 'planning', 'README.md'))).toBe(true);
   });
 
   it('should support custom docs directory', () => {
-    run('init -e claude -p requirements -d custom/docs', { cwd: projectDir });
+    run(['init', '-e', 'claude', '-p', 'requirements', '-d', 'custom/docs'], { cwd: projectDir });
 
     expect(existsSync(join(projectDir, 'custom', 'docs', 'requirements', 'README.md'))).toBe(true);
   });
 
   it('should not create workflow slash command directories', () => {
-    run('init -e claude --all', { cwd: projectDir });
+    run(['init', '-e', 'claude', '--all'], { cwd: projectDir });
 
     expect(existsSync(join(projectDir, '.claude', 'commands'))).toBe(false);
     expect(existsSync(join(projectDir, '.cursor', 'commands'))).toBe(false);
@@ -132,7 +132,7 @@ describe('init command', () => {
   });
 
   it('should initialize Cursor without workflow slash command directories', () => {
-    run('init -e cursor -p requirements', { cwd: projectDir });
+    run(['init', '-e', 'cursor', '-p', 'requirements'], { cwd: projectDir });
 
     expect(existsSync(join(projectDir, 'docs', 'ai', 'requirements', 'README.md'))).toBe(true);
     expect(existsSync(join(projectDir, '.cursor', 'commands'))).toBe(false);
@@ -150,7 +150,7 @@ paths:
 `;
     require('fs').writeFileSync(templatePath, templateContent);
 
-    const result = run(`init -t "${templatePath}"`, { cwd: projectDir });
+    const result = run(['init', '-t', templatePath], { cwd: projectDir });
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toContain('AI DevKit project initialized successfully!');
   });
@@ -166,7 +166,7 @@ registries:
 `;
     require('fs').writeFileSync(templatePath, templateContent);
 
-    const result = run(`init -t "${templatePath}"`, { cwd: projectDir });
+    const result = run(['init', '-t', templatePath], { cwd: projectDir });
     expect(result.exitCode).toBe(0);
 
     const config = JSON.parse(readFileSync(join(projectDir, '.ai-devkit.json'), 'utf-8'));
@@ -199,13 +199,13 @@ describe('lint command', () => {
   });
 
   it('should run lint on uninitialized project', () => {
-    const result = run('lint', { cwd: projectDir });
+    const result = run(['lint'], { cwd: projectDir });
     // Should complete (may have failures but shouldn't crash)
     expect(result.stdout).toBeDefined();
   });
 
   it('should run lint with --json flag', () => {
-    const result = run('lint --json', { cwd: projectDir });
+    const result = run(['lint', '--json'], { cwd: projectDir });
     const output = result.stdout.trim();
     const json = JSON.parse(output);
     expect(json).toHaveProperty('checks');
@@ -214,16 +214,16 @@ describe('lint command', () => {
   });
 
   it('should lint initialized project', () => {
-    run('init -e claude --all', { cwd: projectDir });
-    const result = run('lint --json', { cwd: projectDir });
+    run(['init', '-e', 'claude', '--all'], { cwd: projectDir });
+    const result = run(['lint', '--json'], { cwd: projectDir });
     const json = JSON.parse(result.stdout.trim());
     expect(json).toHaveProperty('checks');
     expect(Array.isArray(json.checks)).toBe(true);
   });
 
   it('should lint with feature flag', () => {
-    run('init -e claude --all', { cwd: projectDir });
-    const result = run('lint -f my-feature --json', { cwd: projectDir });
+    run(['init', '-e', 'claude', '--all'], { cwd: projectDir });
+    const result = run(['lint', '-f', 'my-feature', '--json'], { cwd: projectDir });
     const json = JSON.parse(result.stdout.trim());
     expect(json).toHaveProperty('feature');
     expect(json.feature.normalizedName).toBe('my-feature');
@@ -231,10 +231,10 @@ describe('lint command', () => {
 
   it('warns when feature branch exists without a dedicated worktree', () => {
     seedGitRepo(projectDir);
-    run('init -e claude -p requirements,design', { cwd: projectDir });
+    run(['init', '-e', 'claude', '-p', 'requirements,design'], { cwd: projectDir });
     git(projectDir, 'branch feature-sample');
 
-    const result = run('lint -f feature-sample --json', { cwd: projectDir });
+    const result = run(['lint', '-f', 'feature-sample', '--json'], { cwd: projectDir });
     const json = JSON.parse(result.stdout.trim());
     expect(
       json.checks.some(
@@ -246,9 +246,9 @@ describe('lint command', () => {
 
   it('fails when feature branch does not exist', () => {
     seedGitRepo(projectDir);
-    run('init -e claude -p requirements,design', { cwd: projectDir });
+    run(['init', '-e', 'claude', '-p', 'requirements,design'], { cwd: projectDir });
 
-    const result = run('lint -f sample --json', { cwd: projectDir });
+    const result = run(['lint', '-f', 'sample', '--json'], { cwd: projectDir });
     const json = JSON.parse(result.stdout.trim());
     expect(json.pass).toBe(false);
     expect(json.checks.some((check: { category: string; level: string }) => check.category === 'git-worktree' && check.level === 'miss')).toBe(
@@ -259,7 +259,7 @@ describe('lint command', () => {
   it('reports non-git directory as required failure for feature lint', () => {
     const dir = mkdtempSync(join(tmpdir(), 'ai-devkit-lint-nogit-'));
     try {
-      const result = run('lint -f sample --json', { cwd: dir });
+      const result = run(['lint', '-f', 'sample', '--json'], { cwd: dir });
       const json = JSON.parse(result.stdout.trim());
       expect(
         json.checks.some(
@@ -299,17 +299,15 @@ describe('memory commands', () => {
 
   it('should store and search knowledge', () => {
     const title = `E2E API Design Practices ${uid}`;
-    const storeResult = run(
-      `memory store -t "${title}" -c "When building REST APIs always use Response DTOs instead of returning domain entities directly ref ${uid}."`,
-      { cwd: projectDir }
-    );
+    const content = `When building REST APIs always use Response DTOs instead of returning domain entities directly ref ${uid}.`;
+    const storeResult = run(['memory', 'store', '-t', title, '-c', content], { cwd: projectDir });
     expect(storeResult.exitCode).toBe(0);
     const stored = JSON.parse(storeResult.stdout.trim());
     expect(stored.success).toBe(true);
     expect(stored.id).toBeDefined();
     expect(existsSync(projectMemoryDbPath)).toBe(true);
 
-    const searchResult = run(`memory search -q "${title}"`, { cwd: projectDir });
+    const searchResult = run(['memory', 'search', '-q', title], { cwd: projectDir });
     expect(searchResult.exitCode).toBe(0);
     const searched = JSON.parse(searchResult.stdout.trim());
     expect(searched.results).toBeDefined();
@@ -317,8 +315,10 @@ describe('memory commands', () => {
   });
 
   it('should store with tags and scope', () => {
+    const title = `E2E Backend Testing Strategy ${uid}`;
+    const content = `Integration tests should always hit a real database rather than mocks ensuring migration issues are caught ref ${uid}.`;
     const result = run(
-      `memory store -t "E2E Backend Testing Strategy ${uid}" -c "Integration tests should always hit a real database rather than mocks ensuring migration issues are caught ref ${uid}." --tags "testing,backend" -s "project:e2e-${uid}"`,
+      ['memory', 'store', '-t', title, '-c', content, '--tags', 'testing,backend', '-s', `project:e2e-${uid}`],
       { cwd: projectDir }
     );
     expect(result.exitCode).toBe(0);
@@ -327,15 +327,14 @@ describe('memory commands', () => {
   });
 
   it('should update stored knowledge', () => {
-    const storeResult = run(
-      `memory store -t "E2E Deployment Checklist ${uid}" -c "Before deploying to production ensure all tests pass and database migrations are reviewed and documented ref ${uid}."`,
-      { cwd: projectDir }
-    );
+    const title = `E2E Deployment Checklist ${uid}`;
+    const content = `Before deploying to production ensure all tests pass and database migrations are reviewed and documented ref ${uid}.`;
+    const storeResult = run(['memory', 'store', '-t', title, '-c', content], { cwd: projectDir });
     expect(storeResult.exitCode).toBe(0);
     const stored = JSON.parse(storeResult.stdout.trim());
 
     const updateResult = run(
-      `memory update --id ${stored.id} -t "E2E Updated Deployment Checklist ${uid}"`,
+      ['memory', 'update', '--id', String(stored.id), '-t', `E2E Updated Deployment Checklist ${uid}`],
       { cwd: projectDir }
     );
     expect(updateResult.exitCode).toBe(0);
@@ -344,12 +343,11 @@ describe('memory commands', () => {
   });
 
   it('should search with --table flag', () => {
-    run(
-      `memory store -t "E2E Component Architecture ${uid}" -c "Use compound components pattern for complex UI elements providing better composition and reducing prop drilling ref ${uid}."`,
-      { cwd: projectDir }
-    );
+    const title = `E2E Component Architecture ${uid}`;
+    const content = `Use compound components pattern for complex UI elements providing better composition and reducing prop drilling ref ${uid}.`;
+    run(['memory', 'store', '-t', title, '-c', content], { cwd: projectDir });
 
-    const result = run(`memory search -q "E2E Component Architecture ${uid}" --table`, { cwd: projectDir });
+    const result = run(['memory', 'search', '-q', title, '--table'], { cwd: projectDir });
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toContain('ID');
     expect(result.stdout).toContain('Title');
@@ -357,7 +355,7 @@ describe('memory commands', () => {
   });
 
   it('should reject invalid store input', () => {
-    const result = run('memory store -t "Short" -c "Too short"', { cwd: projectDir });
+    const result = run(['memory', 'store', '-t', 'Short', '-c', 'Too short'], { cwd: projectDir });
     expect(result.exitCode).not.toBe(0);
   });
 
@@ -365,7 +363,7 @@ describe('memory commands', () => {
     const title = `E2E Stdin Store ${uid}`;
     const content =
       'Knowledge supplied through stdin must still meet the minimum content length requirement for memory store.';
-    const storeResult = run(`memory store -t "${title}" --json`, {
+    const storeResult = run(['memory', 'store', '-t', title, '--json'], {
       cwd: projectDir,
       input: content,
     });
@@ -378,13 +376,12 @@ describe('memory commands', () => {
 
   it('should search with limit', () => {
     for (let i = 1; i <= 3; i++) {
-      run(
-        `memory store -t "E2E Knowledge item ${i} ${uid}" -c "This is detailed content for knowledge item number ${i} with unique identifier ${uid} to meet the minimum length."`,
-        { cwd: projectDir }
-      );
+      const title = `E2E Knowledge item ${i} ${uid}`;
+      const content = `This is detailed content for knowledge item number ${i} with unique identifier ${uid} to meet the minimum length.`;
+      run(['memory', 'store', '-t', title, '-c', content], { cwd: projectDir });
     }
 
-    const result = run(`memory search -q "E2E Knowledge item ${uid}" -l 2`, { cwd: projectDir });
+    const result = run(['memory', 'search', '-q', `E2E Knowledge item ${uid}`, '-l', '2'], { cwd: projectDir });
     expect(result.exitCode).toBe(0);
     const searched = JSON.parse(result.stdout.trim());
     expect(searched.results.length).toBeLessThanOrEqual(2);
@@ -397,7 +394,7 @@ describe('phase command', () => {
   beforeEach(() => {
     projectDir = createTempProject();
     // Initialize first
-    run('init -e claude -p requirements', { cwd: projectDir });
+    run(['init', '-e', 'claude', '-p', 'requirements'], { cwd: projectDir });
   });
 
   afterEach(() => {
@@ -405,7 +402,7 @@ describe('phase command', () => {
   });
 
   it('should add a new phase', () => {
-    const result = run('phase testing', { cwd: projectDir });
+    const result = run(['phase', 'testing'], { cwd: projectDir });
     expect(result.exitCode).toBe(0);
 
     expect(existsSync(join(projectDir, 'docs', 'ai', 'testing', 'README.md'))).toBe(true);
@@ -434,12 +431,12 @@ describe('install command', () => {
       createdAt: new Date().toISOString()
     });
 
-    const result = run('install', { cwd: projectDir });
+    const result = run(['install'], { cwd: projectDir });
     expect(result.exitCode).toBe(0);
   });
 
   it('should fail with missing config file', () => {
-    const result = run('install -c nonexistent.json', { cwd: projectDir });
+    const result = run(['install', '-c', 'nonexistent.json'], { cwd: projectDir });
     expect(result.exitCode).not.toBe(0);
   });
 
@@ -455,7 +452,7 @@ describe('install command', () => {
       createdAt: new Date().toISOString()
     });
 
-    const result = run('install --yes', { cwd: projectDir });
+    const result = run(['install', '--yes'], { cwd: projectDir });
     expect(result.exitCode).toBe(0);
     expect(result.stderr).not.toMatch(/unknown option ['"]--yes['"]/);
     expect(readFileSync(join(docsDir, 'README.md'), 'utf-8')).toBe('keep-me\n');
@@ -480,7 +477,7 @@ describe('install command', () => {
       createdAt: new Date().toISOString()
     });
 
-    const result = run('install', { cwd: projectDir, env: { HOME: homeDir } });
+    const result = run(['install'], { cwd: projectDir, env: { HOME: homeDir } });
     expect(result.exitCode).toBe(0);
     expect(existsSync(join(projectDir, '.kiro', 'skills', 'kiro-fixture', 'SKILL.md'))).toBe(true);
   });
@@ -499,7 +496,7 @@ describe('install command', () => {
       createdAt: new Date().toISOString()
     });
 
-    const result = run('install', { cwd: projectDir });
+    const result = run(['install'], { cwd: projectDir });
     expect(result.exitCode).toBe(0);
   });
 });
@@ -521,7 +518,7 @@ describe('skill command', () => {
     });
 
     try {
-      const added = run('skill add-registry jarvis/skills .', {
+      const added = run(['skill', 'add-registry', 'jarvis/skills', '.'], {
         cwd: projectDir,
         env: { HOME: homeDir },
       });
@@ -531,7 +528,7 @@ describe('skill command', () => {
       expect(config.registries['jarvis/skills']).toBe(`file://${realpathSync(projectDir)}`);
       expect(existsSync(join(homeDir, '.ai-devkit', 'skills', 'jarvis', 'skills'))).toBe(false);
 
-      const installed = run('skill add jarvis/skills dot-fixture', {
+      const installed = run(['skill', 'add', 'jarvis/skills', 'dot-fixture'], {
         cwd: projectDir,
         env: { HOME: homeDir },
       });
@@ -555,20 +552,20 @@ describe('skill command', () => {
     });
 
     try {
-      const added = run('skill add-registry local/skills ./local-registry', {
+      const added = run(['skill', 'add-registry', 'local/skills', './local-registry'], {
         cwd: projectDir, env: { HOME: homeDir },
       });
       expect(added.exitCode).toBe(0);
       const config = JSON.parse(readFileSync(join(projectDir, '.ai-devkit.json'), 'utf8'));
       expect(config.registries['local/skills']).toBe(`file://${realpathSync(registryDir)}`);
 
-      const installed = run('skill add local/skills local-test', {
+      const installed = run(['skill', 'add', 'local/skills', 'local-test'], {
         cwd: projectDir, env: { HOME: homeDir },
       });
       expect(installed.exitCode).toBe(0);
       expect(existsSync(join(projectDir, '.claude', 'skills', 'local-test', 'SKILL.md'))).toBe(true);
 
-      const removed = run('skill remove-registry local/skills', {
+      const removed = run(['skill', 'remove-registry', 'local/skills'], {
         cwd: projectDir, env: { HOME: homeDir },
       });
       expect(removed.exitCode).toBe(0);
@@ -581,9 +578,9 @@ describe('skill command', () => {
 
   it('should list skills (empty)', () => {
     const projectDir = createTempProject();
-    run('init -e claude -p requirements', { cwd: projectDir });
+    run(['init', '-e', 'claude', '-p', 'requirements'], { cwd: projectDir });
 
-    const result = run('skill list', { cwd: projectDir });
+    const result = run(['skill', 'list'], { cwd: projectDir });
     expect(result.exitCode).toBe(0);
 
     cleanupTempProject(projectDir);
@@ -615,7 +612,7 @@ describe('skill command', () => {
       const skillDir = join(projectDir, '.claude', 'skills', 'dev-lifecycle');
       mkdirSync(skillDir, { recursive: true });
 
-      const result = run('skill remove dev-lifecycle', { cwd: projectDir });
+      const result = run(['skill', 'remove', 'dev-lifecycle'], { cwd: projectDir });
       expect(result.exitCode).toBe(0);
 
       // Skill directory should be gone
@@ -642,7 +639,7 @@ describe('skill command', () => {
       const skillDir = join(projectDir, '.claude', 'skills', 'dev-lifecycle');
       mkdirSync(skillDir, { recursive: true });
 
-      run('skill remove dev-lifecycle', { cwd: projectDir });
+      run(['skill', 'remove', 'dev-lifecycle'], { cwd: projectDir });
 
       const config = JSON.parse(readFileSync(join(projectDir, '.ai-devkit.json'), 'utf-8'));
       const skills = (config.skills ?? []) as Array<{ name: string }>;
@@ -659,7 +656,7 @@ describe('Node.js compatibility', () => {
     expect(major).toBeGreaterThanOrEqual(20);
 
     // CLI should work on this Node version
-    const result = run('--version');
+    const result = run(['--version']);
     expect(result.exitCode).toBe(0);
   });
 });
@@ -738,7 +735,7 @@ describe('agent sessions command', () => {
   });
 
   it('lists the sessions subcommand in agent --help', () => {
-    const result = run('agent --help', { env: { HOME: home } });
+    const result = run(['agent', '--help'], { env: { HOME: home } });
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toContain('sessions');
   });
@@ -746,7 +743,7 @@ describe('agent sessions command', () => {
   it('shows the --all hint when default-cwd lookup is empty', () => {
     const projectDir = createTempProject();
     try {
-      const result = run('agent sessions', { cwd: projectDir, env: { HOME: home } });
+      const result = run(['agent', 'sessions'], { cwd: projectDir, env: { HOME: home } });
       expect(result.exitCode).toBe(0);
       expect(result.stdout).toContain('--all');
     } finally {
@@ -763,7 +760,7 @@ describe('agent sessions command', () => {
     try {
       writeClaudeSession(home, canonical, 'claude-here', 'hello from project');
 
-      const result = run('agent sessions --json', { cwd: projectDir, env: { HOME: home } });
+      const result = run(['agent', 'sessions', '--json'], { cwd: projectDir, env: { HOME: home } });
       expect(result.exitCode).toBe(0);
 
       const sessions = JSON.parse(result.stdout) as Array<{
@@ -789,7 +786,7 @@ describe('agent sessions command', () => {
     const worktreeCwd = '/repo/.worktrees/feature';
     writeClaudeSessionInLaunchDir(home, launchCwd, worktreeCwd, 'wt-session', 'in worktree');
 
-    const result = run(`agent sessions --cwd "${worktreeCwd}" --json`, { env: { HOME: home } });
+    const result = run(['agent', 'sessions', '--cwd', worktreeCwd, '--json'], { env: { HOME: home } });
     expect(result.exitCode).toBe(0);
 
     const sessions = JSON.parse(result.stdout) as Array<{ sessionId: string; cwd: string }>;
@@ -802,7 +799,7 @@ describe('agent sessions command', () => {
     writeClaudeSession(home, '/repo-b', 'claude-b', 'b');
     writeCodexSession(home, '/repo-codex', 'codex-1', 'codex hi');
 
-    const result = run('agent sessions --all --json', { env: { HOME: home } });
+    const result = run(['agent', 'sessions', '--all', '--json'], { env: { HOME: home } });
     expect(result.exitCode).toBe(0);
 
     const sessions = JSON.parse(result.stdout) as Array<{ type: string; sessionId: string }>;
@@ -814,7 +811,7 @@ describe('agent sessions command', () => {
     writeClaudeSession(home, '/repo-claude', 'claude-1', 'c');
     writeCodexSession(home, '/repo-codex', 'codex-1', 'cx');
 
-    const result = run('agent sessions --all --type codex --json', { env: { HOME: home } });
+    const result = run(['agent', 'sessions', '--all', '--type', 'codex', '--json'], { env: { HOME: home } });
     expect(result.exitCode).toBe(0);
 
     const sessions = JSON.parse(result.stdout) as Array<{ type: string; sessionId: string }>;
@@ -824,7 +821,7 @@ describe('agent sessions command', () => {
   });
 
   it('rejects an invalid --type with a clear error', () => {
-    const result = run('agent sessions --all --type wrong', { env: { HOME: home } });
+    const result = run(['agent', 'sessions', '--all', '--type', 'wrong'], { env: { HOME: home } });
     expect(result.exitCode).not.toBe(0);
     expect(result.stderr + result.stdout).toMatch(/Invalid --type "wrong"/);
   });
@@ -834,7 +831,7 @@ describe('agent sessions command', () => {
     writeClaudeSession(home, '/r2', 's2', 'two');
     writeClaudeSession(home, '/r3', 's3', 'three');
 
-    const result = run('agent sessions --all --limit 2 --json', { env: { HOME: home } });
+    const result = run(['agent', 'sessions', '--all', '--limit', '2', '--json'], { env: { HOME: home } });
     expect(result.exitCode).toBe(0);
 
     const sessions = JSON.parse(result.stdout) as Array<{ sessionId: string }>;
@@ -846,7 +843,7 @@ describe('agent sessions command', () => {
       writeClaudeSession(home, `/r${i}`, `s${i}`, `msg-${i}`);
     }
 
-    const result = run('agent sessions --all --limit 0 --json', { env: { HOME: home } });
+    const result = run(['agent', 'sessions', '--all', '--limit', '0', '--json'], { env: { HOME: home } });
     expect(result.exitCode).toBe(0);
 
     const sessions = JSON.parse(result.stdout) as Array<unknown>;
@@ -856,7 +853,7 @@ describe('agent sessions command', () => {
   it('emits a JSON schema with expected fields and ISO date strings', () => {
     writeClaudeSession(home, '/repo', 'claude-z', 'hello');
 
-    const result = run('agent sessions --all --json', { env: { HOME: home } });
+    const result = run(['agent', 'sessions', '--all', '--json'], { env: { HOME: home } });
     expect(result.exitCode).toBe(0);
 
     const sessions = JSON.parse(result.stdout);
