@@ -117,6 +117,60 @@ describe("DurableAgentRepository SQLite concurrency", () => {
     other.close();
   });
 
+  it.each([
+    { operation: "acquireRun", previousProviderStart: null },
+    { operation: "reconcile", previousProviderStart: null },
+    { operation: "acquireRun", previousProviderStart: "old-provider-start" },
+    { operation: "reconcile", previousProviderStart: "old-provider-start" },
+  ] as const)(
+    "$operation preserves a provider registered during inspection (previous start: $previousProviderStart)",
+    async ({ operation, previousProviderStart }) => {
+      const { cwd, dbPath } = fixture();
+      const owner = new DurableAgentRepository({
+        dbPath,
+        processInspector: { getIdentity: (pid) => ({ pid, startedAt: "old-owner-start" }) },
+      });
+      const agent = await owner.create({ name: "provider-race", cwd });
+      const { token } = await owner.acquireRun(agent.id);
+      const provider = { pid: process.pid + 1, startedAt: "live-provider-start" };
+      if (previousProviderStart !== null) {
+        await owner.recordProviderProcess(agent.id, token, {
+          pid: provider.pid,
+          startedAt: previousProviderStart,
+        });
+      }
+
+      let registration: Promise<void> | undefined;
+      const recovering = new DurableAgentRepository({
+        dbPath,
+        processInspector: {
+          getIdentity(pid) {
+            if (!registration) {
+              registration = owner.recordProviderProcess(agent.id, token, provider);
+            }
+            return pid === provider.pid ? provider : { pid, startedAt: "new-owner-start" };
+          },
+        },
+      });
+
+      if (operation === "acquireRun") {
+        await expect(recovering.acquireRun(agent.id)).rejects.toMatchObject({
+          code: "DURABLE_AGENT_BUSY",
+        });
+      } else {
+        await recovering.reconcile();
+      }
+      await registration;
+
+      expect(await recovering.getById(agent.id)).toMatchObject({
+        state: "running",
+        sessionHealth: "uninitialized",
+        lastResult: null,
+        activeRun: { token, provider },
+      });
+    },
+  );
+
   it("maps a corrupt database to a store error", () => {
     const { dbPath } = fixture();
     fs.mkdirSync(path.dirname(dbPath), { recursive: true });
