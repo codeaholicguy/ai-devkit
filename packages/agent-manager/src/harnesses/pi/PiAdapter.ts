@@ -85,6 +85,7 @@ export class PiAdapter implements AgentAdapter {
       ...trackerResult.agents,
       ...cacheResult.agents,
       ...legacyResult.agents,
+      ...trackerResult.ephemeral.map((processInfo) => this.mapper.mapProcessOnlyAgent(processInfo)),
       ...unmatchedProcesses.map((processInfo) => this.mapper.mapProcessOnlyAgent(processInfo)),
     ];
   }
@@ -157,10 +158,12 @@ export class PiAdapter implements AgentAdapter {
     return { agents: mapped.agents, fallback: [...fallback, ...mapped.fallback] };
   }
 
-  private mapTrackerMatches(processes: ProcessInfo[]): MappedAgentResult {
-    const { matches, fallback } = this.createTracker().match(processes);
+  private mapTrackerMatches(
+    processes: ProcessInfo[],
+  ): MappedAgentResult & { ephemeral: ProcessInfo[] } {
+    const { matches, fallback, ephemeral } = this.createTracker().match(processes);
     const mapped = this.mapSessionFileMatches(matches);
-    return { agents: mapped.agents, fallback: [...fallback, ...mapped.fallback] };
+    return { agents: mapped.agents, fallback: [...fallback, ...mapped.fallback], ephemeral };
   }
 
   private mapLegacyMatches(

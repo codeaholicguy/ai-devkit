@@ -4,6 +4,8 @@ import type { ProcessInfo } from "../../adapters/AgentAdapter.js";
 import { safeReadFile } from "../../utils/session.js";
 import { homeDir } from "../shared.js";
 
+export const EPHEMERAL_SESSION_MARKER = "ephemeral";
+
 export interface PiTrackerMatch {
   process: ProcessInfo;
   filePath: string;
@@ -12,6 +14,7 @@ export interface PiTrackerMatch {
 export interface PiTrackerMatchResult {
   matches: PiTrackerMatch[];
   fallback: ProcessInfo[];
+  ephemeral: ProcessInfo[];
 }
 
 export interface PiSessionTrackerOptions {
@@ -31,13 +34,18 @@ export class PiSessionTracker {
 
   match(processes: ProcessInfo[]): PiTrackerMatchResult {
     const tracker = this.readTracker();
-    if (tracker.size === 0) return { matches: [], fallback: processes };
+    if (tracker.size === 0) return { matches: [], fallback: processes, ephemeral: [] };
 
     const matches: PiTrackerMatch[] = [];
     const fallback: ProcessInfo[] = [];
+    const ephemeral: ProcessInfo[] = [];
 
     for (const processInfo of processes) {
       const filePath = tracker.get(processInfo.pid);
+      if (filePath === EPHEMERAL_SESSION_MARKER) {
+        ephemeral.push(processInfo);
+        continue;
+      }
       if (!filePath || !this.isTrustedSessionPath(filePath) || !fs.existsSync(filePath)) {
         fallback.push(processInfo);
         continue;
@@ -46,7 +54,7 @@ export class PiSessionTracker {
       matches.push({ process: processInfo, filePath });
     }
 
-    return { matches, fallback };
+    return { matches, fallback, ephemeral };
   }
 
   private readTracker(): Map<number, string> {

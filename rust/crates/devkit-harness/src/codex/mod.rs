@@ -161,6 +161,8 @@ fn is_variadic_flag_value(arg: &str) -> bool {
     !arg.starts_with('-') && !CODEX_SUBCOMMANDS.contains(&arg)
 }
 
+const EPHEMERAL_SESSION_MARKER: &str = "ephemeral";
+
 /// `~/.codex/ai-devkit/sessions.json` — pid→session filePath written by the
 /// CLI when it launches managed codex sessions.
 struct SessionMapping {
@@ -169,22 +171,30 @@ struct SessionMapping {
 }
 
 impl SessionMapping {
-    fn match_processes<'a>(&self, processes: &[&'a AgentProc]) -> Vec<(&'a AgentProc, String)> {
+    fn match_processes<'a>(
+        &self,
+        processes: &[&'a AgentProc],
+    ) -> (Vec<(&'a AgentProc, String)>, Vec<&'a AgentProc>) {
         let mapping = self.read();
         if mapping.is_empty() {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
         let mut out = Vec::new();
+        let mut ephemeral = Vec::new();
         for &proc in processes {
             let Some(file_path) = mapping.get(&proc.pid) else {
                 continue;
             };
+            if file_path == EPHEMERAL_SESSION_MARKER {
+                ephemeral.push(proc);
+                continue;
+            }
             if !self.is_trusted(file_path) || !Path::new(file_path).exists() {
                 continue;
             }
             out.push((proc, file_path.clone()));
         }
-        out
+        (out, ephemeral)
     }
 
     fn read(&self) -> HashMap<i64, String> {
@@ -317,13 +327,15 @@ impl HarnessAdapter for CodexAdapter {
                 .join("sessions.json"),
             sessions_dir: self.sessions_dir.clone(),
         };
-        let mapped: HashMap<i64, String> = mapping
-            .match_processes(&procs)
-            .into_iter()
-            .map(|(p, f)| (p.pid, f))
-            .collect();
+        let (mapped_pairs, ephemeral_procs) = mapping.match_processes(&procs);
+        let mapped: HashMap<i64, String> =
+            mapped_pairs.into_iter().map(|(p, f)| (p.pid, f)).collect();
+        let ephemeral_pids: HashSet<i64> = ephemeral_procs.iter().map(|p| p.pid).collect();
         let mut fallback: Vec<&AgentProc> = Vec::new();
         for &proc in &procs {
+            if ephemeral_pids.contains(&proc.pid) {
+                continue;
+            }
             match mapped.get(&proc.pid) {
                 Some(file_path) => match parser::read_session(file_path) {
                     Some(session) => {
@@ -380,9 +392,13 @@ impl HarnessAdapter for CodexAdapter {
             }
         }
 
-        // 4. process-only: direct parse failures, then locator survivors.
+        // 4. process-only: ephemeral mapping entries, direct parse failures, then locator survivors.
         // `matches.fallback` excludes every proc that produced a direct match.
-        for &proc in direct_fallback.iter().chain(matches.fallback.iter()) {
+        for &proc in ephemeral_procs
+            .iter()
+            .chain(direct_fallback.iter())
+            .chain(matches.fallback.iter())
+        {
             if done_pids.contains(&proc.pid) {
                 continue;
             }
@@ -440,6 +456,66 @@ mod tests {
         assert!(is_helper_command("codex --image a.png b.png sandbox"));
         // `foo` is not a subcommand → swallowed as image value.
         assert!(!is_helper_command("codex --image a.png b.png foo"));
+    }
+
+    #[test]
+    fn ephemeral_mapping_entry_skips_stale_registry_and_session_scan() {
+        let home =
+            std::env::temp_dir().join(format!("aidk-codex-ephemeral-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let stale = home.join(".codex/sessions/2026/03/18/stale.jsonl");
+        std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
+        std::fs::write(
+            &stale,
+            format!(
+                "{}\n{}\n",
+                serde_json::json!({"type":"session_meta","payload":{"id":"sess-old","timestamp":"2026-03-18T15:00:00Z","cwd":"/repo"}}),
+                serde_json::json!({"type":"event","timestamp":"2026-03-18T15:00:01Z","payload":{"type":"agent_message","message":"old session"}}),
+            ),
+        )
+        .unwrap();
+        let mapping = home.join(".codex/ai-devkit/sessions.json");
+        std::fs::create_dir_all(mapping.parent().unwrap()).unwrap();
+        std::fs::write(
+            &mapping,
+            serde_json::json!({"4242": EPHEMERAL_SESSION_MARKER}).to_string(),
+        )
+        .unwrap();
+        let db = home.join(".ai-devkit/agents.db");
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE agents (type TEXT NOT NULL, pid INTEGER NOT NULL, name TEXT NOT NULL,
+                session_file_path TEXT NOT NULL DEFAULT '', started_at TEXT NOT NULL DEFAULT '');",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO agents (type,pid,name,session_file_path) VALUES ('codex',4242,'codex-a',?1)",
+            [stale.to_string_lossy()],
+        )
+        .unwrap();
+        drop(conn);
+
+        let procs = vec![AgentProc {
+            pid: 4242,
+            ppid: Some(1),
+            tty: None,
+            command: Some("codex --ephemeral".into()),
+            cwd: Some("/repo".into()),
+            session_file: None,
+            start_time_ms: None,
+        }];
+        let adapter = CodexAdapter::new(&home);
+        let out = adapter.detect(&SweepContext {
+            processes: &procs,
+            now: 0,
+            home: &home,
+        });
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].pid, 4242);
+        assert_eq!(out[0].session_id, "pid-4242");
+        assert_eq!(out[0].session_file_path, None);
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
