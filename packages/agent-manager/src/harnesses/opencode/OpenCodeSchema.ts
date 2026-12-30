@@ -67,6 +67,46 @@ function candidateScore(candidate: SessionCandidate): number {
   return 0;
 }
 
+/** No v2 session rows and no rows in `session_message` (legacy storage only). */
+export function isLegacyOnlyOpenCodeDatabase(db: Database.Database): boolean {
+  if (!hasTable(db, "session")) {
+    return false;
+  }
+  if (hasTable(db, "session_v2")) {
+    const v2Row = db.prepare("SELECT 1 AS ok FROM session_v2 LIMIT 1").get() as
+      | { ok: number }
+      | undefined;
+    if (v2Row?.ok === 1) return false;
+  }
+  if (hasTable(db, "session_message")) {
+    const msgRow = db.prepare("SELECT 1 AS ok FROM session_message LIMIT 1").get() as
+      | { ok: number }
+      | undefined;
+    if (msgRow?.ok === 1) return false;
+  }
+  return true;
+}
+
+function findLegacyNewestSessionForDirectory(
+  db: Database.Database,
+  directory: string,
+): OpenCodeSessionRow | null {
+  try {
+    const row = db
+      .prepare(
+        `SELECT id, directory, time_created FROM session
+         WHERE directory = ?
+         ORDER BY time_created DESC
+         LIMIT 1`,
+      )
+      .get(directory) as { id: string; directory: string; time_created: number } | undefined;
+    if (!row) return null;
+    return { id: row.id, directory: row.directory, timeCreated: row.time_created };
+  } catch {
+    return null;
+  }
+}
+
 function legacySessionIdsWithV2Messages(db: Database.Database): Set<string> {
   const ids = new Set<string>();
   if (!hasTable(db, "session_message") || !hasTable(db, "session")) return ids;
@@ -92,16 +132,28 @@ function listCandidatesForDirectory(db: Database.Database, directory: string): S
   if (hasTable(db, "session_v2")) {
     try {
       const rows = db
-        .prepare("SELECT id, directory, time_created FROM session_v2 WHERE directory = ?")
-        .all(directory) as Array<{ id: string; directory: string; time_created: number }>;
+        .prepare(
+          `SELECT s.id, s.directory, s.time_created,
+                  COALESCE(
+                    (SELECT MAX(m.time_updated) FROM session_message m WHERE m.session_id = s.id),
+                    s.time_created
+                  ) AS activity_ms
+           FROM session_v2 s
+           WHERE s.directory = ?`,
+        )
+        .all(directory) as Array<{
+        id: string;
+        directory: string;
+        time_created: number;
+        activity_ms: number;
+      }>;
       for (const row of rows) {
-        const activity = maxMessageActivity(db, row.id, "v2") ?? row.time_created;
         out.push({
           id: row.id,
           directory: row.directory,
           timeCreated: row.time_created,
           source: "v2",
-          activityMs: activity,
+          activityMs: row.activity_ms,
         });
       }
     } catch {
@@ -112,17 +164,29 @@ function listCandidatesForDirectory(db: Database.Database, directory: string): S
   if (hasTable(db, "session")) {
     try {
       const rows = db
-        .prepare("SELECT id, directory, time_created FROM session WHERE directory = ?")
-        .all(directory) as Array<{ id: string; directory: string; time_created: number }>;
+        .prepare(
+          `SELECT s.id, s.directory, s.time_created,
+                  COALESCE(
+                    (SELECT MAX(m.time_updated) FROM message m WHERE m.session_id = s.id),
+                    0
+                  ) AS activity_ms
+           FROM session s
+           WHERE s.directory = ?`,
+        )
+        .all(directory) as Array<{
+        id: string;
+        directory: string;
+        time_created: number;
+        activity_ms: number;
+      }>;
       for (const row of rows) {
         if (skipLegacy.has(row.id)) continue;
-        const activity = maxMessageActivity(db, row.id, "legacy") ?? 0;
         out.push({
           id: row.id,
           directory: row.directory,
           timeCreated: row.time_created,
           source: "legacy",
-          activityMs: activity,
+          activityMs: row.activity_ms,
         });
       }
     } catch {
@@ -146,11 +210,109 @@ function pickBestCandidate(candidates: SessionCandidate[]): SessionCandidate | n
   });
 }
 
+function bestSessionCandidateForDirectory(
+  db: Database.Database,
+  directory: string,
+  source: SessionSource,
+): SessionCandidate | null {
+  if (source === "v2" && hasTable(db, "session_v2")) {
+    try {
+      if (!hasTable(db, "session_message")) {
+        const row = db
+          .prepare(
+            `SELECT id, directory, time_created FROM session_v2 WHERE directory = ?
+             ORDER BY time_created DESC LIMIT 1`,
+          )
+          .get(directory) as
+          | { id: string; directory: string; time_created: number }
+          | undefined;
+        if (!row) return null;
+        return {
+          id: row.id,
+          directory: row.directory,
+          timeCreated: row.time_created,
+          source: "v2",
+          activityMs: row.time_created,
+        };
+      }
+      const row = db
+        .prepare(
+          `WITH dir AS (
+             SELECT id, directory, time_created FROM session_v2 WHERE directory = ?
+           )
+           SELECT dir.id, dir.directory, dir.time_created,
+                  COALESCE(MAX(sm.time_updated), dir.time_created) AS activity_ms
+           FROM dir
+           LEFT JOIN session_message sm ON sm.session_id = dir.id
+           GROUP BY dir.id
+           ORDER BY activity_ms DESC, dir.time_created DESC
+           LIMIT 1`,
+        )
+        .get(directory) as
+        | { id: string; directory: string; time_created: number; activity_ms: number }
+        | undefined;
+      if (!row) return null;
+      return {
+        id: row.id,
+        directory: row.directory,
+        timeCreated: row.time_created,
+        source: "v2",
+        activityMs: row.activity_ms,
+      };
+    } catch {
+      return null;
+    }
+  }
+  if (source === "legacy" && hasTable(db, "session")) {
+    const skipLegacy = legacySessionIdsWithV2Messages(db);
+    try {
+      const rows = db
+        .prepare(
+          `WITH dir AS (
+             SELECT id, directory, time_created FROM session WHERE directory = ?
+           )
+           SELECT dir.id, dir.directory, dir.time_created,
+                  COALESCE(MAX(m.time_updated), 0) AS activity_ms
+           FROM dir
+           LEFT JOIN message m ON m.session_id = dir.id
+           GROUP BY dir.id
+           ORDER BY activity_ms DESC, dir.time_created DESC
+           LIMIT 1`,
+        )
+        .all(directory) as Array<{
+        id: string;
+        directory: string;
+        time_created: number;
+        activity_ms: number;
+      }>;
+      const row = rows.find((r) => !skipLegacy.has(r.id));
+      if (!row) return null;
+      return {
+        id: row.id,
+        directory: row.directory,
+        timeCreated: row.time_created,
+        source: "legacy",
+        activityMs: row.activity_ms,
+      };
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
 export function findNewestSessionForDirectory(
   db: Database.Database,
   directory: string,
 ): OpenCodeSessionRow | null {
-  const best = pickBestCandidate(listCandidatesForDirectory(db, directory));
+  if (isLegacyOnlyOpenCodeDatabase(db)) {
+    return findLegacyNewestSessionForDirectory(db, directory);
+  }
+  const candidates = [
+    bestSessionCandidateForDirectory(db, directory, "v2"),
+    bestSessionCandidateForDirectory(db, directory, "legacy"),
+  ].filter((row): row is SessionCandidate => row != null);
+  const best = pickBestCandidate(candidates);
   if (!best) return null;
   return { id: best.id, directory: best.directory, timeCreated: best.timeCreated };
 }

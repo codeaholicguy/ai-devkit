@@ -34,6 +34,8 @@ export interface AgentSendWaitOptions {
   maxWaitMs: number;
   timeoutLabel?: string;
   emptyWaitingGraceMs?: number;
+  /** Override for tests; defaults to {@link AGENT_SEND_WAIT_SESSION_FILE_GRACE_MS}. */
+  sessionAttributionGraceMs?: number;
 }
 
 export interface AgentSendWaitResult {
@@ -64,27 +66,12 @@ export interface WaitForAgentResponseParams {
   onStatus?: (message: string) => void;
 }
 
-function shouldDeferEmptyWaitingOnBorrowedSession(params: {
-  ownSessionConfirmedAtWaitStart: boolean;
-  initialMessageCount: number;
-  latestConversation: ConversationMessage[];
-  waitStartedAtMs: number;
-  nowMs: number;
-}): boolean {
-  if (params.ownSessionConfirmedAtWaitStart) {
-    return false;
-  }
-  if (params.nowMs - params.waitStartedAtMs >= AGENT_SEND_WAIT_SESSION_FILE_GRACE_MS) {
-    return false;
-  }
-  if (params.latestConversation.length === 0) {
-    return false;
-  }
-  if (params.latestConversation[params.latestConversation.length - 1]?.role !== "assistant") {
-    return false;
-  }
-  const sinceWait = params.latestConversation.slice(params.initialMessageCount);
-  return !sinceWait.some((message) => message.role === "user");
+/** True when the transcript grew after the send call (new turn row landed). */
+export function waitPromptVisibleInTranscript(
+  transcriptLength: number,
+  transcriptLengthBeforeSend: number,
+): boolean {
+  return transcriptLength > transcriptLengthBeforeSend;
 }
 
 export interface SendReporter {
@@ -206,6 +193,8 @@ export async function waitForAgentResponse(
   let emptyWaitingSince: number | null = null;
   const messages: ConversationMessage[] = [];
   const emptyWaitingGraceMs = options.emptyWaitingGraceMs ?? AGENT_SEND_WAIT_EMPTY_WAITING_GRACE_MS;
+  const sessionAttributionGraceMs =
+    options.sessionAttributionGraceMs ?? AGENT_SEND_WAIT_SESSION_FILE_GRACE_MS;
   let sessionFilePath = target.sessionFilePath;
   let sessionId = target.sessionId;
 
@@ -236,10 +225,10 @@ export async function waitForAgentResponse(
     if (agent.sessionFilePath && agent.sessionFilePath !== sessionFilePath) {
       sessionFilePath = agent.sessionFilePath;
       sessionId = agent.sessionId;
-      lastSeenCount = conversationBaselineForWait(
-        adapter.getConversation(sessionFilePath, { verbose: false }),
-      );
+      const switched = adapter.getConversation(sessionFilePath, { verbose: false });
+      lastSeenCount = conversationBaselineForWait(switched);
       emptyWaitingSince = null;
+      latestConversation = switched;
     }
 
     const hasAssistantOutput = messages.length > 0;
@@ -261,34 +250,15 @@ export async function waitForAgentResponse(
         };
       }
 
+      const promptVisible = waitPromptVisibleInTranscript(
+        latestConversation.length,
+        transcriptLengthBeforeSend,
+      );
       if (
-        shouldDeferEmptyWaitingOnBorrowedSession({
-          ownSessionConfirmedAtWaitStart,
-          initialMessageCount,
-          latestConversation,
-          waitStartedAtMs: startedAt,
-          nowMs: Date.now(),
-        })
+        !promptVisible &&
+        !ownSessionConfirmedAtWaitStart &&
+        Date.now() - startedAt < sessionAttributionGraceMs
       ) {
-        emptyWaitingSince = null;
-        const elapsedMs = Date.now() - startedAt;
-        const remainingMs = options.maxWaitMs - elapsedMs;
-        await sleep(Math.min(options.pollIntervalMs, remainingMs));
-        continue;
-      }
-
-      if (
-        latestConversation.length > 0 &&
-        latestConversation[latestConversation.length - 1]?.role === "user"
-      ) {
-        emptyWaitingSince = null;
-        const elapsedMs = Date.now() - startedAt;
-        const remainingMs = options.maxWaitMs - elapsedMs;
-        await sleep(Math.min(options.pollIntervalMs, remainingMs));
-        continue;
-      }
-
-      if (messages.length === 0 && latestConversation.length <= transcriptLengthBeforeSend) {
         emptyWaitingSince = null;
         const elapsedMs = Date.now() - startedAt;
         const remainingMs = options.maxWaitMs - elapsedMs;
@@ -726,5 +696,5 @@ function targetKey(agent: AgentInfo): string {
 const AGENT_SEND_WAIT_POLL_INTERVAL_MS = 2000;
 const AGENT_SEND_WAIT_MAX_WAIT_MS = 10 * 60 * 1000;
 const AGENT_SEND_WAIT_EMPTY_WAITING_GRACE_MS = 1000;
-const AGENT_SEND_WAIT_SESSION_FILE_GRACE_MS = 30_000;
+export const AGENT_SEND_WAIT_SESSION_FILE_GRACE_MS = 30_000;
 const AGENT_SEND_WAIT_SESSION_FILE_POLL_INTERVAL_MS = 500;

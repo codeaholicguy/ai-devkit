@@ -1,7 +1,13 @@
-import { AgentStatus, type AgentInfo, type ConversationMessage } from "@ai-devkit/agent-manager";
+import {
+  AgentStatus,
+  type AgentInfo,
+  type AgentType,
+  type ConversationMessage,
+} from "@ai-devkit/agent-manager";
 import { DaemonRpcError } from "@ai-devkit/daemon-client";
 import {
   conversationBaselineForWait,
+  waitPromptVisibleInTranscript,
   waitForAgentResponse,
   assertSendTargetOptions,
   sendToAgentGroup,
@@ -532,42 +538,216 @@ describe("waitForAgentResponse", () => {
     expect(result.messages.at(-1)?.content).toBe("PONG");
   });
 
-  it("defers empty waiting only before the agent's own session is confirmed", async () => {
-    const waiting = makeAgent({
-      status: AgentStatus.WAITING,
-      sessionId: "pid-10",
-      sessionFilePath: "/tmp/db::ses_borrowed",
-    });
-    const manager = {
-      listAgents: vi.fn<() => Promise<AgentInfo[]>>().mockResolvedValue([waiting]),
-    };
-    const adapter = {
-      getConversation: vi
-        .fn<() => ConversationMessage[]>()
-        .mockReturnValue([
-          makeMessage({ role: "user", content: "old" }),
-          makeMessage({ role: "assistant", content: "done" }),
-        ]),
-    };
-    const promise = waitForAgentResponse({
-      manager,
-      adapter,
-      target: {
-        id: "repo-a",
-        name: "repo-a",
-        type: "opencode",
-        pid: 10,
-        sessionId: "pid-10",
-        sessionFilePath: "/tmp/db::ses_borrowed",
-      },
-      initialMessageCount: 2,
-      ownSessionConfirmedAtWaitStart: false,
-      transcriptLengthBeforeSend: 0,
+  describe("empty wait without hanging until --timeout", () => {
+    async function emptyWaitElapsed(params: {
+      type: AgentType;
+      conversation: ConversationMessage[];
+      transcriptLengthBeforeSend: number;
+      ownSessionConfirmed?: boolean;
+      emptyWaitingGraceMs?: number;
+      maxWaitMs?: number;
+    }): Promise<number> {
+      const waiting = makeAgent({ status: AgentStatus.WAITING, type: params.type });
+      const manager = {
+        listAgents: vi.fn<() => Promise<AgentInfo[]>>().mockResolvedValue([waiting]),
+      };
+      const adapter = {
+        getConversation: vi.fn<() => ConversationMessage[]>().mockReturnValue(params.conversation),
+      };
+      const started = Date.now();
+      await waitForAgentResponse({
+        manager,
+        adapter,
+        target: {
+          id: "repo-a",
+          name: "repo-a",
+          type: params.type,
+          pid: 10,
+          sessionId: params.type === "opencode" ? "ses_1" : "session-1",
+          sessionFilePath: params.type === "opencode" ? "/tmp/db::ses_1" : "/tmp/session.jsonl",
+        },
+        initialMessageCount: conversationBaselineForWait(params.conversation),
+        transcriptLengthBeforeSend: params.transcriptLengthBeforeSend,
+        ownSessionConfirmedAtWaitStart: params.ownSessionConfirmed ?? true,
+        options: {
+          pollIntervalMs: 0,
+          maxWaitMs: params.maxWaitMs ?? 30_000,
+          emptyWaitingGraceMs: params.emptyWaitingGraceMs ?? 100,
+        },
+        onAssistantMessage: () => {},
+      });
+      return Date.now() - started;
+    }
 
-      options: { pollIntervalMs: 50, maxWaitMs: 500 },
-      onAssistantMessage: () => {},
+    it("returns quickly on Claude when the turn failed with user last (main-like ~1s grace)", async () => {
+      const conversation = [
+        makeMessage({ role: "user", content: "prior" }),
+        makeMessage({ role: "user", content: "new prompt" }),
+      ];
+      const elapsed = await emptyWaitElapsed({
+        type: "claude",
+        conversation,
+        transcriptLengthBeforeSend: 1,
+      });
+      expect(elapsed).toBeLessThan(800);
     });
-    await expect(promise).rejects.toThrow(/Timed out waiting/);
+
+    it("returns quickly on OpenCode for interrupted-style user-last waiting", async () => {
+      const conversation = [
+        makeMessage({ role: "user", content: "go" }),
+        makeMessage({ role: "assistant", content: "PONG" }),
+        makeMessage({ role: "user", content: "again" }),
+      ];
+      const elapsed = await emptyWaitElapsed({
+        type: "opencode",
+        conversation,
+        transcriptLengthBeforeSend: 2,
+      });
+      expect(elapsed).toBeLessThan(800);
+    });
+
+    it("returns quickly when the prompt was never recorded (slash command style)", async () => {
+      const conversation = [makeMessage({ role: "assistant", content: "prior reply" })];
+      const elapsed = await emptyWaitElapsed({
+        type: "claude",
+        conversation,
+        transcriptLengthBeforeSend: conversation.length,
+      });
+      expect(elapsed).toBeLessThan(800);
+    });
+
+    it("does not spin until maxWait when user is last but the prompt is already visible", async () => {
+      const conversation = [
+        makeMessage({ role: "user", content: "new" }),
+      ];
+      const elapsed = await emptyWaitElapsed({
+        type: "claude",
+        conversation,
+        transcriptLengthBeforeSend: 0,
+        maxWaitMs: 5000,
+      });
+      expect(elapsed).toBeLessThan(800);
+    });
+
+    it("caps wait for unconfirmed sessions when the prompt has not landed yet", async () => {
+      const waiting = makeAgent({
+        status: AgentStatus.WAITING,
+        sessionId: "pid-10",
+        type: "opencode",
+        sessionFilePath: "/tmp/db::ses_old",
+      });
+      const manager = {
+        listAgents: vi.fn<() => Promise<AgentInfo[]>>().mockResolvedValue([waiting]),
+      };
+      const adapter = {
+        getConversation: vi
+          .fn<() => ConversationMessage[]>()
+          .mockReturnValue([
+            makeMessage({ role: "user", content: "old" }),
+            makeMessage({ role: "assistant", content: "done" }),
+          ]),
+      };
+      const started = Date.now();
+      await waitForAgentResponse({
+        manager,
+        adapter,
+        target: {
+          id: "repo-a",
+          name: "repo-a",
+          type: "opencode",
+          pid: 10,
+          sessionId: "pid-10",
+          sessionFilePath: "/tmp/db::ses_old",
+        },
+        initialMessageCount: 2,
+        ownSessionConfirmedAtWaitStart: false,
+        transcriptLengthBeforeSend: 2,
+        options: {
+          pollIntervalMs: 10,
+          maxWaitMs: 60_000,
+          emptyWaitingGraceMs: 30,
+          sessionAttributionGraceMs: 120,
+        },
+        onAssistantMessage: () => {},
+      });
+      const elapsed = Date.now() - started;
+      expect(elapsed).toBeGreaterThan(90);
+      expect(elapsed).toBeLessThan(600);
+    });
+
+    it("returns quickly after session path switches to a shorter transcript", async () => {
+      const waitingOld = makeAgent({
+        status: AgentStatus.WAITING,
+        sessionFilePath: "/tmp/db::ses_old",
+        sessionId: "ses_old",
+      });
+      const waitingNew = makeAgent({
+        status: AgentStatus.WAITING,
+        sessionFilePath: "/tmp/db::ses_new",
+        sessionId: "ses_new",
+      });
+      const manager = {
+        listAgents: vi
+          .fn<() => Promise<AgentInfo[]>>()
+          .mockResolvedValueOnce([waitingOld])
+          .mockResolvedValue([waitingNew]),
+      };
+      const adapter = {
+        getConversation: vi
+          .fn<(path: string) => ConversationMessage[]>()
+          .mockImplementation((path: string) => {
+            if (path.includes("ses_new")) {
+              return [makeMessage({ role: "user", content: "fresh" })];
+            }
+            return [
+              makeMessage({ role: "user", content: "old" }),
+              makeMessage({ role: "assistant", content: "done" }),
+            ];
+          }),
+      };
+      const started = Date.now();
+      const result = await waitForAgentResponse({
+        manager,
+        adapter,
+        target: {
+          id: "repo-a",
+          name: "repo-a",
+          type: "opencode",
+          pid: 10,
+          sessionId: "ses_old",
+          sessionFilePath: "/tmp/db::ses_old",
+        },
+        initialMessageCount: 2,
+        transcriptLengthBeforeSend: 0,
+        ownSessionConfirmedAtWaitStart: false,
+        options: {
+          pollIntervalMs: 0,
+          maxWaitMs: 5000,
+          emptyWaitingGraceMs: 50,
+        },
+        onAssistantMessage: () => {},
+      });
+      expect(result.sessionFilePath).toContain("ses_new");
+      expect(Date.now() - started).toBeLessThan(800);
+    });
+
+    it("returns quickly for tool-only OpenCode turns with empty assistant text", async () => {
+      const conversation = [
+        makeMessage({ role: "user", content: "go" }),
+        makeMessage({ role: "assistant", content: "" }),
+      ];
+      const elapsed = await emptyWaitElapsed({
+        type: "opencode",
+        conversation,
+        transcriptLengthBeforeSend: 1,
+      });
+      expect(elapsed).toBeLessThan(800);
+    });
+  });
+
+  it("treats transcript growth as prompt visibility for second-send waits", () => {
+    expect(waitPromptVisibleInTranscript(3, 2)).toBe(true);
+    expect(waitPromptVisibleInTranscript(2, 2)).toBe(false);
   });
 
   it("returns quickly on a confirmed session when the prompt is not in the slice yet", async () => {

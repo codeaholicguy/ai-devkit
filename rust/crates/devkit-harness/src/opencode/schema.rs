@@ -78,6 +78,47 @@ fn candidate_score(c: &SessionCandidate) -> i64 {
     }
 }
 
+pub fn is_legacy_only_opencode_database(conn: &Connection) -> bool {
+    if !has_table(conn, "session") {
+        return false;
+    }
+    if has_table(conn, "session_v2") {
+        if conn
+            .query_row("SELECT 1 FROM session_v2 LIMIT 1", [], |_| Ok(()))
+            .is_ok()
+        {
+            return false;
+        }
+    }
+    if has_table(conn, "session_message") {
+        if conn
+            .query_row("SELECT 1 FROM session_message LIMIT 1", [], |_| Ok(()))
+            .is_ok()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn find_legacy_newest_session_for_directory(
+    conn: &Connection,
+    directory: &str,
+) -> Option<SessionRow> {
+    conn.query_row(
+        "SELECT id, directory, time_created FROM session WHERE directory = ?1 ORDER BY time_created DESC LIMIT 1",
+        [directory],
+        |r| {
+            Ok(SessionRow {
+                session_id: r.get(0)?,
+                directory: r.get(1)?,
+                time_created_ms: r.get(2)?,
+            })
+        },
+    )
+    .ok()
+}
+
 fn legacy_session_ids_with_v2_messages(conn: &Connection) -> HashSet<String> {
     let mut ids = HashSet::new();
     if !has_table(conn, "session_message") || !has_table(conn, "session") {
@@ -122,73 +163,109 @@ fn pick_best<'a>(candidates: &[&'a SessionCandidate]) -> Option<&'a SessionCandi
     })
 }
 
-fn list_candidates_for_directory(conn: &Connection, directory: &str) -> Vec<SessionCandidate> {
-    let skip_legacy = legacy_session_ids_with_v2_messages(conn);
-    let mut out = Vec::new();
-
-    if has_table(conn, "session_v2") {
-        if let Ok(mut stmt) =
-            conn.prepare("SELECT id, directory, time_created FROM session_v2 WHERE directory = ?1")
-        {
-            let rows = stmt.query_map([directory], |r| {
-                Ok(SessionRow {
-                    session_id: r.get(0)?,
-                    directory: r.get(1)?,
-                    time_created_ms: r.get(2)?,
-                })
-            });
-            if let Ok(rows) = rows {
-                for row in rows.flatten() {
-                    let activity = max_message_activity(conn, &row.session_id, SessionSource::V2)
-                        .unwrap_or(row.time_created_ms);
-                    out.push(SessionCandidate {
-                        row,
-                        source: SessionSource::V2,
-                        activity_ms: activity,
-                    });
-                }
+fn best_session_candidate_for_directory(
+    conn: &Connection,
+    directory: &str,
+    source: SessionSource,
+) -> Option<SessionCandidate> {
+    match source {
+        SessionSource::V2 if has_table(conn, "session_v2") => {
+            if !has_table(conn, "session_message") {
+                return conn
+                    .query_row(
+                        "SELECT id, directory, time_created FROM session_v2 WHERE directory = ?1 ORDER BY time_created DESC LIMIT 1",
+                        [directory],
+                        |r| {
+                            Ok(SessionCandidate {
+                                row: SessionRow {
+                                    session_id: r.get(0)?,
+                                    directory: r.get(1)?,
+                                    time_created_ms: r.get(2)?,
+                                },
+                                source: SessionSource::V2,
+                                activity_ms: r.get(2)?,
+                            })
+                        },
+                    )
+                    .ok();
             }
+            conn
+                .query_row(
+                    "WITH dir AS (SELECT id, directory, time_created FROM session_v2 WHERE directory = ?1)
+                     SELECT dir.id, dir.directory, dir.time_created,
+                            COALESCE(MAX(sm.time_updated), dir.time_created) AS activity_ms
+                     FROM dir
+                     LEFT JOIN session_message sm ON sm.session_id = dir.id
+                     GROUP BY dir.id
+                     ORDER BY activity_ms DESC, dir.time_created DESC
+                     LIMIT 1",
+                    [directory],
+                    |r| {
+                        Ok(SessionCandidate {
+                            row: SessionRow {
+                                session_id: r.get(0)?,
+                                directory: r.get(1)?,
+                                time_created_ms: r.get(2)?,
+                            },
+                            source: SessionSource::V2,
+                            activity_ms: r.get(3)?,
+                        })
+                    },
+                )
+                .ok()
         }
-    }
-
-    if has_table(conn, "session") {
-        if let Ok(mut stmt) =
-            conn.prepare("SELECT id, directory, time_created FROM session WHERE directory = ?1")
-        {
-            let rows = stmt.query_map([directory], |r| {
-                Ok(SessionRow {
-                    session_id: r.get(0)?,
-                    directory: r.get(1)?,
-                    time_created_ms: r.get(2)?,
-                })
-            });
-            if let Ok(rows) = rows {
-                for row in rows.flatten() {
-                    if skip_legacy.contains(&row.session_id) {
-                        continue;
-                    }
-                    let activity =
-                        max_message_activity(conn, &row.session_id, SessionSource::Legacy)
-                            .unwrap_or(0);
-                    out.push(SessionCandidate {
-                        row,
+        SessionSource::Legacy if has_table(conn, "session") => {
+            let skip = legacy_session_ids_with_v2_messages(conn);
+            let mut stmt = conn
+                .prepare(
+                    "WITH dir AS (SELECT id, directory, time_created FROM session WHERE directory = ?1)
+                     SELECT dir.id, dir.directory, dir.time_created,
+                            COALESCE(MAX(m.time_updated), 0) AS activity_ms
+                     FROM dir
+                     LEFT JOIN message m ON m.session_id = dir.id
+                     GROUP BY dir.id
+                     ORDER BY activity_ms DESC, dir.time_created DESC",
+                )
+                .ok()?;
+            let rows = stmt
+                .query_map([directory], |r| {
+                    Ok(SessionCandidate {
+                        row: SessionRow {
+                            session_id: r.get(0)?,
+                            directory: r.get(1)?,
+                            time_created_ms: r.get(2)?,
+                        },
                         source: SessionSource::Legacy,
-                        activity_ms: activity,
-                    });
+                        activity_ms: r.get(3)?,
+                    })
+                })
+                .ok()?;
+            for row in rows.flatten() {
+                if !skip.contains(&row.row.session_id) {
+                    return Some(row);
                 }
             }
+            None
         }
+        _ => None,
     }
-
-    out
 }
 
 pub fn find_newest_session_for_directory(conn: &Connection, directory: &str) -> Option<SessionRow> {
-    let candidates = list_candidates_for_directory(conn, directory);
+    if is_legacy_only_opencode_database(conn) {
+        return find_legacy_newest_session_for_directory(conn, directory);
+    }
+    let candidates = [
+        best_session_candidate_for_directory(conn, directory, SessionSource::V2),
+        best_session_candidate_for_directory(conn, directory, SessionSource::Legacy),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>();
     let refs: Vec<&SessionCandidate> = candidates.iter().collect();
     pick_best(&refs).map(|c| c.row.clone())
 }
-#[allow(dead_code)] // parity with TS listAllSessions
+
 pub fn list_all_sessions(conn: &Connection) -> Vec<SessionRow> {
     let skip_legacy = legacy_session_ids_with_v2_messages(conn);
     let mut by_id: HashMap<String, SessionCandidate> = HashMap::new();
@@ -327,6 +404,21 @@ mod tests {
     }
 
     #[test]
+    fn legacy_only_uses_time_created_not_activity() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session (id TEXT, directory TEXT, time_created INTEGER);
+             CREATE TABLE message (id TEXT, session_id TEXT, time_updated INTEGER);
+             INSERT INTO session VALUES ('ses_old','/repo',100),('ses_new','/repo',200);
+             INSERT INTO message VALUES ('m1','ses_old',99999);",
+        )
+        .unwrap();
+        assert!(is_legacy_only_opencode_database(&conn));
+        let row = find_newest_session_for_directory(&conn, "/repo").unwrap();
+        assert_eq!(row.session_id, "ses_new");
+    }
+
+    #[test]
     fn list_dedupes_same_session_id() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
@@ -341,6 +433,43 @@ mod tests {
             .map(|r| r.session_id)
             .collect();
         assert_eq!(ids, vec!["same"]);
+    }
+
+    #[test]
+    fn large_directory_lookup_is_single_pass() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session_v2 (id TEXT, directory TEXT, time_created INTEGER);
+             CREATE TABLE session_message (
+               id TEXT, session_id TEXT, type TEXT, seq INTEGER,
+               time_created INTEGER, time_updated INTEGER, data TEXT);",
+        )
+        .unwrap();
+        let dir = "/big-repo";
+        let tx = conn.unchecked_transaction().unwrap();
+        for i in 0..1000 {
+            tx.execute(
+                "INSERT INTO session_v2 (id, directory, time_created) VALUES (?1, ?2, ?3)",
+                rusqlite::params![format!("ses_{i}"), dir, i],
+            )
+            .unwrap();
+        }
+        for m in 0..100_000 {
+            let sid = format!("ses_{}", m % 1000);
+            tx.execute(
+                "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data)
+                 VALUES (?1, ?2, 'user', 1, ?3, ?3, '{}')",
+                rusqlite::params![format!("m_{m}"), sid, m],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        let start = std::time::Instant::now();
+        let row = find_newest_session_for_directory(&conn, dir).unwrap();
+        let ms = start.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(row.session_id, "ses_999");
+        assert!(ms < 2500.0, "lookup took {ms:.1}ms");
+        eprintln!("rust_lookup_ms v2_mixed={ms:.1} winner={}", row.session_id);
     }
 }
 
