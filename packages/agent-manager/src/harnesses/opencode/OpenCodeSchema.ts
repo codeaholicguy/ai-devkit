@@ -13,6 +13,10 @@ interface SessionCandidate extends OpenCodeSessionRow {
   activityMs: number;
 }
 
+function v2ReadsDisabledForTest(): boolean {
+  return process.env.AI_DEVKIT_OPENCODE_DISABLE_V2 === "1";
+}
+
 function hasTable(db: Database.Database, name: string): boolean {
   const row = db
     .prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = ?")
@@ -22,6 +26,7 @@ function hasTable(db: Database.Database, name: string): boolean {
 
 /** True when this session's transcript lives in `session_message` (OpenCode 2.x). */
 export function sessionUsesV2Messages(db: Database.Database, sessionId: string): boolean {
+  if (v2ReadsDisabledForTest()) return false;
   if (!hasTable(db, "session_message")) return false;
   try {
     const row = db
@@ -89,7 +94,7 @@ function listCandidatesForDirectory(db: Database.Database, directory: string): S
   const skipLegacy = legacySessionIdsWithV2Messages(db);
   const out: SessionCandidate[] = [];
 
-  if (hasTable(db, "session_v2")) {
+  if (hasTable(db, "session_v2") && !v2ReadsDisabledForTest()) {
     try {
       const rows = db
         .prepare("SELECT id, directory, time_created FROM session_v2 WHERE directory = ?")
@@ -171,7 +176,7 @@ export function findSessionById(
       /* fall through */
     }
   }
-  if (hasTable(db, "session_v2")) {
+  if (hasTable(db, "session_v2") && !v2ReadsDisabledForTest()) {
     try {
       const row = db
         .prepare("SELECT id, directory, time_created FROM session_v2 WHERE id = ?")
@@ -220,7 +225,7 @@ function listAllCandidates(db: Database.Database): SessionCandidate[] {
     byId.set(candidate.id, merged);
   };
 
-  if (hasTable(db, "session_v2")) {
+  if (hasTable(db, "session_v2") && !v2ReadsDisabledForTest()) {
     try {
       const rows = db.prepare("SELECT id, directory, time_created FROM session_v2").all() as Array<{
         id: string;

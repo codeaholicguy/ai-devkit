@@ -316,9 +316,10 @@ export async function sendToAgent({
       maxWaitMs: Math.min(waitTimeout.maxWaitMs, AGENT_SEND_WAIT_SESSION_FILE_GRACE_MS),
       onStatus: writeWaitStatus,
     }));
-  const initialMessageCount =
-    waitPrep.initialMessageCount ??
-    waitPrep.adapter.getConversation(sessionFilePath, { verbose: false }).length;
+  // When the session file did not exist yet, seed from zero. A snapshot taken after
+  // the file appears can already include the assistant reply (fast vendors), which
+  // makes slice(lastSeenCount) miss the response we are waiting for.
+  const initialMessageCount = waitPrep.initialMessageCount ?? 0;
 
   const waitResult = await waitForAgentResponse({
     manager,

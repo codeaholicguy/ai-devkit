@@ -309,6 +309,40 @@ describe("waitForAgentResponse", () => {
     );
   });
 
+  it("returns output with initialMessageCount zero when the transcript was already complete on first read", async () => {
+    const waiting = makeAgent({ status: AgentStatus.WAITING });
+    const manager = {
+      listAgents: vi.fn<() => Promise<AgentInfo[]>>().mockResolvedValue([waiting]),
+    };
+    const conversation = [
+      makeMessage({ role: "user", content: "Reply with exactly PONG" }),
+      makeMessage({ role: "assistant", content: "PONG" }),
+    ];
+    const adapter = {
+      getConversation: vi.fn<() => ConversationMessage[]>().mockReturnValue(conversation),
+    };
+    const emitted: ConversationMessage[] = [];
+
+    const result = await waitForAgentResponse({
+      manager,
+      adapter,
+      target: {
+        id: "repo-a",
+        name: "repo-a",
+        type: "claude",
+        pid: 10,
+        sessionId: "session-1",
+        sessionFilePath: "/tmp/opencode.db::ses_new",
+      },
+      initialMessageCount: 0,
+      options: { pollIntervalMs: 0, maxWaitMs: 1000 },
+      onAssistantMessage: (message) => emitted.push(message),
+    });
+
+    expect(emitted.map((message) => message.content)).toEqual(["PONG"]);
+    expect(result.messages.map((message) => message.content)).toEqual(["PONG"]);
+  });
+
   it("keeps polling briefly when waiting status appears before assistant transcript output", async () => {
     const waiting = makeAgent({ status: AgentStatus.WAITING });
     const manager = {

@@ -40,6 +40,9 @@ export class OpenCodeAgentMapper {
   }
 
   private determineStatus(stats: OpenCodeSessionStats, lastActive: Date): AgentStatus {
+    if (stats.lastAssistantErrored) {
+      return AgentStatus.WAITING;
+    }
     if (stats.lastRole === "assistant" && stats.lastAssistantCompleted) {
       return AgentStatus.WAITING;
     }

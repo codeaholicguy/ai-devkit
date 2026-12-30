@@ -15,6 +15,7 @@ pub struct SessionStats {
     pub last_role: Option<String>,
     pub last_time_updated_ms: i64,
     pub last_assistant_completed: bool,
+    pub last_assistant_errored: bool,
     pub summary: String,
 }
 
@@ -110,6 +111,7 @@ fn stats_legacy_inner(db: &Connection, session_id: &str) -> Option<SessionStats>
         last_role,
         last_time_updated_ms: heartbeat.or(last_time_updated).unwrap_or(0),
         last_assistant_completed: last_assistant.map(|(c, _)| c).unwrap_or(false),
+        last_assistant_errored: last_assistant.map(|(_, e)| e).unwrap_or(false),
         summary: match first_text {
             FirstText::Text(t) => t,
             _ => String::new(),
@@ -136,15 +138,16 @@ fn stats_v2_inner(db: &Connection, session_id: &str) -> Option<SessionStats> {
         )
         .ok()?;
 
-    let last_assistant_data: Option<String> = db
+    let last_assistant: Option<(String, String)> = db
         .query_row(
-            "SELECT data FROM session_message
+            "SELECT id, data FROM session_message
              WHERE session_id = ?1 AND type = 'assistant'
              ORDER BY seq DESC LIMIT 1",
             [session_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .ok();
+    let last_assistant_data = last_assistant.as_ref().map(|(_, d)| d.as_str());
 
     let first_text = db
         .query_row(
@@ -172,17 +175,27 @@ fn stats_v2_inner(db: &Connection, session_id: &str) -> Option<SessionStats> {
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or(Json::Null);
     let assistant_json: Json = last_assistant_data
-        .as_deref()
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or(Json::Null);
 
-    let (last_role, last_assistant_completed) =
+    let (last_role, mut last_assistant_completed, last_assistant_errored) =
         v2_status_from_last(last_type.as_deref(), &last_json, &assistant_json);
+
+    if last_type.as_deref() == Some("idle") && last_assistant_completed {
+        if let Some((assistant_id, assistant_data)) = last_assistant.as_ref() {
+            if !assistant_message_has_text(db, session_id, assistant_id, assistant_data) {
+                last_assistant_completed = false;
+            }
+        } else {
+            last_assistant_completed = false;
+        }
+    }
 
     Some(SessionStats {
         last_role,
         last_time_updated_ms: heartbeat.unwrap_or(last_updated),
         last_assistant_completed,
+        last_assistant_errored,
         summary: match first_text {
             FirstText::Text(t) => t,
             _ => String::new(),
@@ -190,11 +203,55 @@ fn stats_v2_inner(db: &Connection, session_id: &str) -> Option<SessionStats> {
     })
 }
 
+fn assistant_message_has_text(
+    db: &Connection,
+    session_id: &str,
+    message_id: &str,
+    data_json: &str,
+) -> bool {
+    let payload: Json = serde_json::from_str(data_json).unwrap_or(Json::Null);
+    if let Some(content) = payload.get("content").and_then(|c| c.as_array()) {
+        for item in content {
+            if item.get("type").and_then(|t| t.as_str()) == Some("text")
+                && item
+                    .get("text")
+                    .and_then(|t| t.as_str())
+                    .is_some_and(|t| !t.trim().is_empty())
+            {
+                return true;
+            }
+        }
+    }
+    let Ok(mut stmt) = db.prepare(
+        "SELECT data FROM session_part
+         WHERE session_id = ?1 AND message_id = ?2
+         ORDER BY ordinal ASC",
+    ) else {
+        return false;
+    };
+    let rows = stmt.query_map([session_id, message_id], |r| r.get::<_, String>(0));
+    if let Ok(rows) = rows {
+        for row in rows.flatten() {
+            if let Ok(part) = serde_json::from_str::<Json>(&row) {
+                if part.get("type").and_then(|t| t.as_str()) == Some("text")
+                    && part
+                        .get("text")
+                        .and_then(|t| t.as_str())
+                        .is_some_and(|t| !t.trim().is_empty())
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn v2_status_from_last(
     msg_type: Option<&str>,
     last: &Json,
     assistant: &Json,
-) -> (Option<String>, bool) {
+) -> (Option<String>, bool, bool) {
     let assistant_time_completed = last
         .pointer("/time/completed")
         .is_some_and(|v| !v.is_null())
@@ -205,15 +262,24 @@ fn v2_status_from_last(
     match msg_type {
         Some("idle") => {
             let outcome = last.get("outcome").and_then(|v| v.as_str());
-            (Some("assistant".into()), outcome == Some("succeeded"))
+            (
+                Some("assistant".into()),
+                outcome == Some("succeeded"),
+                matches!(outcome, Some("failed") | Some("interrupted")),
+            )
         }
         Some("assistant") => (
             Some("assistant".into()),
             last.pointer("/time/completed")
                 .is_some_and(|v| !v.is_null()),
+            last.get("error").is_some(),
         ),
-        Some("user") => (Some("user".into()), false),
-        other => (other.map(str::to_string), assistant_time_completed),
+        Some("user") => (Some("user".into()), false, false),
+        other => (
+            other.map(str::to_string),
+            assistant_time_completed,
+            assistant.get("error").is_some(),
+        ),
     }
 }
 
@@ -290,6 +356,45 @@ mod tests {
         .unwrap();
         let row = schema::find_newest_session_for_directory(&db, "/repo").unwrap();
         assert_eq!(row.session_id, "ses_resumed");
+    }
+
+    #[test]
+    fn idle_succeeded_requires_assistant_text_before_completed() {
+        let db = v2_db();
+        db.execute_batch(
+            "INSERT INTO session_v2 VALUES ('ses_late','/repo',1);
+             INSERT INTO session_message VALUES ('ma','ses_late','assistant',2,2,2,'{\"time\":{\"created\":2},\"content\":[]}');
+             INSERT INTO session_message VALUES ('mi','ses_late','idle',3,4,4,'{\"outcome\":\"succeeded\"}');",
+        )
+        .unwrap();
+        let stats = get_session_stats(&db, "ses_late");
+        assert!(!stats.last_assistant_completed);
+        db.execute_batch(
+            "INSERT INTO session_part VALUES ('ma','ses_late',0,'text','{\"type\":\"text\",\"text\":\"PONG\"}');",
+        )
+        .unwrap();
+        let stats = get_session_stats(&db, "ses_late");
+        assert!(stats.last_assistant_completed);
+    }
+
+    #[test]
+    fn failed_and_interrupted_idle_set_errored_not_completed() {
+        let db = v2_db();
+        db.execute_batch(
+            "INSERT INTO session_v2 VALUES ('ses_f','/repo',1);
+             INSERT INTO session_message VALUES ('mi','ses_f','idle',1,1,2,'{\"outcome\":\"failed\"}');",
+        )
+        .unwrap();
+        let stats = get_session_stats(&db, "ses_f");
+        assert!(!stats.last_assistant_completed);
+        assert!(stats.last_assistant_errored);
+        db.execute_batch(
+            "INSERT INTO session_message VALUES ('mi2','ses_f','idle',2,3,4,'{\"outcome\":\"interrupted\"}');",
+        )
+        .unwrap();
+        let stats = get_session_stats(&db, "ses_f");
+        assert!(!stats.last_assistant_completed);
+        assert!(stats.last_assistant_errored);
     }
 
     #[test]

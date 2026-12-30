@@ -151,6 +151,9 @@ fn determine_status(
     last_active_ms: i64,
     now_ms: i64,
 ) -> &'static str {
+    if stats.last_assistant_errored {
+        return "waiting";
+    }
     if stats.last_role.as_deref() == Some("assistant") && stats.last_assistant_completed {
         "waiting"
     } else if shared::is_idle(last_active_ms, now_ms) {

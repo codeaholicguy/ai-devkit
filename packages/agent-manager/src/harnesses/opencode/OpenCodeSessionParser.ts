@@ -258,8 +258,8 @@ export class OpenCodeSessionParser {
         .get(sessionId);
 
       const lastAssistant = db
-        .prepare<[string], { data: string }>(`
-                SELECT data
+        .prepare<[string], { messageId: string; data: string }>(`
+                SELECT id AS messageId, data
                 FROM session_message
                 WHERE session_id = ? AND type = 'assistant'
                 ORDER BY seq DESC
@@ -283,10 +283,22 @@ export class OpenCodeSessionParser {
         lastAssistant ? JSON.parse(lastAssistant.data) : null,
       );
 
+      let lastAssistantCompleted = status.lastAssistantCompleted;
+      if (last?.type === "idle" && lastAssistantCompleted && lastAssistant) {
+        const payload = JSON.parse(lastAssistant.data) as OpenCodePartData & {
+          content?: unknown;
+        };
+        const items = this.loadAssistantItems(db, sessionId, lastAssistant.messageId, payload);
+        const hasText = items.some((item) => item.type === "text" && Boolean(item.text?.trim()));
+        if (!hasText) {
+          lastAssistantCompleted = false;
+        }
+      }
+
       return {
         lastRole: status.lastRole,
         lastTimeUpdated: heartbeat?.maxUpdated ?? last?.timeUpdated ?? 0,
-        lastAssistantCompleted: status.lastAssistantCompleted,
+        lastAssistantCompleted,
         lastAssistantErrored: status.lastAssistantErrored,
         summary: first?.text?.trim() ?? "",
       };

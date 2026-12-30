@@ -155,7 +155,34 @@ describe("OpenCode 2.x session_v2 / session_message", () => {
     expect(summaries.filter((s) => s.sessionId === "shared")).toHaveLength(1);
   });
 
-  it("does not treat failed idle as a completed assistant turn", () => {
+  it("does not mark waiting until assistant text is readable after idle succeeded", () => {
+    insertV2Session(db, { id: "ses_late", directory: "/repo", timeCreated: 1 });
+    insertV2Message(db, {
+      id: "ma",
+      sessionId: "ses_late",
+      type: "assistant",
+      seq: 7,
+      timeCreated: 1,
+      timeUpdated: 2,
+      data: { time: { created: 1 }, content: [] },
+    });
+    insertV2Message(db, {
+      id: "mi",
+      sessionId: "ses_late",
+      type: "idle",
+      seq: 13,
+      timeCreated: 3,
+      timeUpdated: 3,
+      data: { outcome: "succeeded" },
+    });
+    expect(parser.getSessionStats(db, "ses_late").lastAssistantCompleted).toBe(false);
+    db.prepare(
+      "INSERT INTO session_part (message_id, session_id, ordinal, type, data) VALUES (?, ?, ?, ?, ?)",
+    ).run("ma", "ses_late", 0, "text", JSON.stringify({ type: "text", text: "PONG" }));
+    expect(parser.getSessionStats(db, "ses_late").lastAssistantCompleted).toBe(true);
+  });
+
+  it("maps failed and interrupted idle to waiting without completed assistant flag", () => {
     insertV2Session(db, { id: "ses_fail", directory: "/repo", timeCreated: 1 });
     insertV2Message(db, {
       id: "mi",
@@ -169,6 +196,33 @@ describe("OpenCode 2.x session_v2 / session_message", () => {
     const stats = parser.getSessionStats(db, "ses_fail");
     expect(stats.lastAssistantCompleted).toBe(false);
     expect(stats.lastAssistantErrored).toBe(true);
+    const mapper = new OpenCodeAgentMapper(dbPath);
+    const agent = mapper.mapSessionToAgent(
+      { sessionId: "ses_fail", directory: "/repo", timeCreated: 1 },
+      stats,
+      {
+        pid: 1,
+        ppid: 0,
+        tty: "pts/0",
+        command: "opencode",
+        cwd: "/repo",
+        startTime: new Date(),
+      },
+    );
+    expect(agent.status).toBe("waiting");
+
+    insertV2Message(db, {
+      id: "mi2",
+      sessionId: "ses_fail",
+      type: "idle",
+      seq: 30,
+      timeCreated: 3,
+      timeUpdated: 4,
+      data: { outcome: "interrupted" },
+    });
+    const interrupted = parser.getSessionStats(db, "ses_fail");
+    expect(interrupted.lastAssistantErrored).toBe(true);
+    expect(interrupted.lastAssistantCompleted).toBe(false);
   });
 
   it("does not complete wait when the last row is user even if a prior turn finished", () => {

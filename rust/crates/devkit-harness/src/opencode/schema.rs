@@ -32,8 +32,15 @@ fn has_table(conn: &Connection, name: &str) -> bool {
     .is_ok()
 }
 
+fn v2_reads_disabled_for_test() -> bool {
+    std::env::var("AI_DEVKIT_OPENCODE_DISABLE_V2").as_deref() == Ok("1")
+}
+
 /// True when this session's transcript is in `session_message` (OpenCode 2.x).
 pub fn session_uses_v2_messages(conn: &Connection, session_id: &str) -> bool {
+    if v2_reads_disabled_for_test() {
+        return false;
+    }
     if !has_table(conn, "session_message") {
         return false;
     }
@@ -125,7 +132,7 @@ fn list_candidates_for_directory(conn: &Connection, directory: &str) -> Vec<Sess
     let skip_legacy = legacy_session_ids_with_v2_messages(conn);
     let mut out = Vec::new();
 
-    if has_table(conn, "session_v2") {
+    if has_table(conn, "session_v2") && !v2_reads_disabled_for_test() {
         if let Ok(mut stmt) =
             conn.prepare("SELECT id, directory, time_created FROM session_v2 WHERE directory = ?1")
         {
@@ -263,7 +270,7 @@ pub fn list_all_sessions(conn: &Connection) -> Vec<SessionRow> {
         }
     };
 
-    if has_table(conn, "session_v2") {
+    if has_table(conn, "session_v2") && !v2_reads_disabled_for_test() {
         if let Ok(mut stmt) = conn.prepare("SELECT id, directory, time_created FROM session_v2") {
             let rows = stmt.query_map([], |r| {
                 Ok(SessionRow {
