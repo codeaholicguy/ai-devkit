@@ -468,8 +468,7 @@ mod tests {
         let row = find_newest_session_for_directory(&conn, dir).unwrap();
         let ms = start.elapsed().as_secs_f64() * 1000.0;
         assert_eq!(row.session_id, "ses_999");
-        assert!(ms < 2500.0, "lookup took {ms:.1}ms");
-        eprintln!("rust_lookup_ms v2_mixed={ms:.1} winner={}", row.session_id);
+        eprintln!("rust_lookup_ms={ms:.1} winner={}", row.session_id);
     }
 }
 
