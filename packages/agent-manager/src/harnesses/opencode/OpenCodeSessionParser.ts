@@ -308,8 +308,8 @@ export class OpenCodeSessionParser {
       const outcome = data.outcome;
       return {
         lastRole: "assistant",
-        lastAssistantCompleted: outcome != null,
-        lastAssistantErrored: outcome === "failed",
+        lastAssistantCompleted: outcome === "succeeded",
+        lastAssistantErrored: outcome === "failed" || outcome === "interrupted",
       };
     }
     if (type === "assistant") {
@@ -323,8 +323,8 @@ export class OpenCodeSessionParser {
     if (type === "user") {
       return {
         lastRole: "user",
-        lastAssistantCompleted: assistantTime?.completed != null,
-        lastAssistantErrored: assistant.error != null,
+        lastAssistantCompleted: false,
+        lastAssistantErrored: false,
       };
     }
     return {

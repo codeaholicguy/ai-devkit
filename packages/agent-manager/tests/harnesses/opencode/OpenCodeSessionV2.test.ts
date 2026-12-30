@@ -39,17 +39,26 @@ describe("OpenCode 2.x session_v2 / session_message", () => {
     });
   });
 
-  it("prefers newer session_v2 over frozen legacy session for the same directory", () => {
+  it("prefers active v2 over frozen legacy shell even when legacy time_created is newer", () => {
     createLegacyTables(db);
     db.prepare("INSERT INTO session (id, directory, time_created) VALUES (?, ?, ?)").run(
       "legacy-frozen",
       "/repo",
-      1_000,
+      9_999_999,
     );
-    insertV2Session(db, { id: "ses_new", directory: "/repo", timeCreated: 2_000 });
+    insertV2Session(db, { id: "ses_resumed", directory: "/repo", timeCreated: 100 });
+    insertV2Message(db, {
+      id: "mu",
+      sessionId: "ses_resumed",
+      type: "user",
+      seq: 4,
+      timeCreated: 1,
+      timeUpdated: 5_000,
+      data: { text: "recent" },
+    });
 
     const opened = locator.openDb();
-    expect(locator.findSessionForDirectory(opened!, "/repo")?.sessionId).toBe("ses_new");
+    expect(locator.findSessionForDirectory(opened!, "/repo")?.sessionId).toBe("ses_resumed");
   });
 
   it("still reads a legacy-only session transcript", () => {
@@ -131,6 +140,73 @@ describe("OpenCode 2.x session_v2 / session_message", () => {
     );
     expect(agent.status).toBe("waiting");
     expect(agent.sessionFilePath).toBe(`${dbPath}::ses_1`);
+  });
+
+  it("does not list the same session id twice when it exists in legacy and v2 tables", () => {
+    createLegacyTables(db);
+    db.prepare("INSERT INTO session (id, directory, time_created) VALUES (?, ?, ?)").run(
+      "shared",
+      "/repo",
+      1,
+    );
+    insertV2Session(db, { id: "shared", directory: "/repo", timeCreated: 1 });
+    locator.openDb();
+    const summaries = locator.listSessions();
+    expect(summaries.filter((s) => s.sessionId === "shared")).toHaveLength(1);
+  });
+
+  it("does not treat failed idle as a completed assistant turn", () => {
+    insertV2Session(db, { id: "ses_fail", directory: "/repo", timeCreated: 1 });
+    insertV2Message(db, {
+      id: "mi",
+      sessionId: "ses_fail",
+      type: "idle",
+      seq: 27,
+      timeCreated: 1,
+      timeUpdated: 2,
+      data: { outcome: "failed", error: { message: "stub failure" } },
+    });
+    const stats = parser.getSessionStats(db, "ses_fail");
+    expect(stats.lastAssistantCompleted).toBe(false);
+    expect(stats.lastAssistantErrored).toBe(true);
+  });
+
+  it("does not complete wait when the last row is user even if a prior turn finished", () => {
+    const now = Date.now();
+    insertV2Session(db, { id: "ses_u", directory: "/repo", timeCreated: 1 });
+    insertV2Message(db, {
+      id: "ma",
+      sessionId: "ses_u",
+      type: "assistant",
+      seq: 7,
+      timeCreated: 1,
+      timeUpdated: now - 1000,
+      data: {
+        time: { created: 1, completed: now - 1000 },
+        content: [{ type: "text", text: "PONG" }],
+      },
+    });
+    insertV2Message(db, {
+      id: "mi",
+      sessionId: "ses_u",
+      type: "idle",
+      seq: 13,
+      timeCreated: now - 999,
+      timeUpdated: now - 999,
+      data: { outcome: "succeeded" },
+    });
+    insertV2Message(db, {
+      id: "mu2",
+      sessionId: "ses_u",
+      type: "user",
+      seq: 16,
+      timeCreated: now,
+      timeUpdated: now,
+      data: { text: "second message" },
+    });
+    const stats = parser.getSessionStats(db, "ses_u");
+    expect(stats.lastRole).toBe("user");
+    expect(stats.lastAssistantCompleted).toBe(false);
   });
 
   it("loads assistant items from session_part when content is empty", () => {

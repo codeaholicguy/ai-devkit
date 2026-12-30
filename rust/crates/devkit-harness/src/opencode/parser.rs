@@ -203,13 +203,16 @@ fn v2_status_from_last(
             .is_some_and(|v| !v.is_null());
 
     match msg_type {
-        Some("idle") => (Some("assistant".into()), last.get("outcome").is_some()),
+        Some("idle") => {
+            let outcome = last.get("outcome").and_then(|v| v.as_str());
+            (Some("assistant".into()), outcome == Some("succeeded"))
+        }
         Some("assistant") => (
             Some("assistant".into()),
             last.pointer("/time/completed")
                 .is_some_and(|v| !v.is_null()),
         ),
-        Some("user") => (Some("user".into()), assistant_time_completed),
+        Some("user") => (Some("user".into()), false),
         other => (other.map(str::to_string), assistant_time_completed),
     }
 }
@@ -276,16 +279,17 @@ mod tests {
     }
 
     #[test]
-    fn mixed_db_prefers_v2_session_row() {
+    fn mixed_db_prefers_v2_activity_over_legacy_time_created() {
         let db = v2_db();
         db.execute_batch(
             "CREATE TABLE session (id TEXT, directory TEXT, time_created INTEGER);
-             INSERT INTO session VALUES ('legacy','/repo',1000);
-             INSERT INTO session_v2 VALUES ('ses_new','/repo',2000);",
+             INSERT INTO session VALUES ('legacy-shell','/repo',999999);
+             INSERT INTO session_v2 VALUES ('ses_resumed','/repo',100);
+             INSERT INTO session_message VALUES ('m1','ses_resumed','user',1,1,5000,'{}');",
         )
         .unwrap();
         let row = schema::find_newest_session_for_directory(&db, "/repo").unwrap();
-        assert_eq!(row.session_id, "ses_new");
+        assert_eq!(row.session_id, "ses_resumed");
     }
 
     #[test]
