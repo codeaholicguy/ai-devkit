@@ -1,6 +1,7 @@
 import { AgentStatus, type AgentInfo, type ConversationMessage } from "@ai-devkit/agent-manager";
 import { DaemonRpcError } from "@ai-devkit/daemon-client";
 import {
+  conversationBaselineForWait,
   waitForAgentResponse,
   assertSendTargetOptions,
   sendToAgentGroup,
@@ -29,6 +30,23 @@ function makeMessage(overrides: Partial<ConversationMessage> = {}): Conversation
     ...overrides,
   };
 }
+
+describe("conversationBaselineForWait", () => {
+  it("returns zero when there is no user message", () => {
+    expect(conversationBaselineForWait([makeMessage({ role: "assistant", content: "old" })])).toBe(
+      0,
+    );
+  });
+
+  it("returns index after the last user message", () => {
+    const conversation = [
+      makeMessage({ role: "user", content: "old prompt" }),
+      makeMessage({ role: "assistant", content: "old reply" }),
+      makeMessage({ role: "user", content: "new prompt" }),
+    ];
+    expect(conversationBaselineForWait(conversation)).toBe(3);
+  });
+});
 
 describe("waitForAgentResponse", () => {
   it("emits only new non-empty assistant messages and stops when the same agent is waiting", async () => {
@@ -307,6 +325,183 @@ describe("waitForAgentResponse", () => {
     expect(onStatus).toHaveBeenCalledWith(
       'Agent "repo-a" returned to waiting without assistant output.',
     );
+  });
+
+  it("returns the current turn when the transcript was already complete on first read", async () => {
+    const waiting = makeAgent({ status: AgentStatus.WAITING });
+    const manager = {
+      listAgents: vi.fn<() => Promise<AgentInfo[]>>().mockResolvedValue([waiting]),
+    };
+    const conversation = [
+      makeMessage({ role: "user", content: "Reply with exactly PONG" }),
+      makeMessage({ role: "assistant", content: "PONG" }),
+    ];
+    const adapter = {
+      getConversation: vi.fn<() => ConversationMessage[]>().mockReturnValue(conversation),
+    };
+    const emitted: ConversationMessage[] = [];
+
+    const result = await waitForAgentResponse({
+      manager,
+      adapter,
+      target: {
+        id: "repo-a",
+        name: "repo-a",
+        type: "claude",
+        pid: 10,
+        sessionId: "session-1",
+        sessionFilePath: "/tmp/opencode.db::ses_new",
+      },
+      initialMessageCount: conversationBaselineForWait(conversation),
+      options: { pollIntervalMs: 0, maxWaitMs: 1000 },
+      onAssistantMessage: (message) => emitted.push(message),
+    });
+
+    expect(emitted.map((message) => message.content)).toEqual(["PONG"]);
+    expect(result.messages.map((message) => message.content)).toEqual(["PONG"]);
+  });
+
+  it("does not replay assistant output from an earlier turn when the baseline follows the last user", async () => {
+    const waiting = makeAgent({ status: AgentStatus.WAITING });
+    const manager = {
+      listAgents: vi.fn<() => Promise<AgentInfo[]>>().mockResolvedValue([waiting]),
+    };
+    const conversation = [
+      makeMessage({ role: "user", content: "first prompt" }),
+      makeMessage({ role: "assistant", content: "FIRST" }),
+      makeMessage({ role: "user", content: "second prompt" }),
+      makeMessage({ role: "assistant", content: "SECOND" }),
+    ];
+    const adapter = {
+      getConversation: vi.fn<() => ConversationMessage[]>().mockReturnValue(conversation),
+    };
+    const emitted: ConversationMessage[] = [];
+
+    const result = await waitForAgentResponse({
+      manager,
+      adapter,
+      target: {
+        id: "repo-a",
+        name: "repo-a",
+        type: "claude",
+        pid: 10,
+        sessionId: "session-1",
+        sessionFilePath: "/tmp/opencode.db::ses_resumed",
+      },
+      initialMessageCount: conversationBaselineForWait(conversation),
+      options: { pollIntervalMs: 0, maxWaitMs: 1000 },
+      onAssistantMessage: (message) => emitted.push(message),
+    });
+
+    expect(emitted.map((message) => message.content)).toEqual(["SECOND"]);
+    expect(result.messages.map((message) => message.content)).toEqual(["SECOND"]);
+  });
+
+  it("follows an updated session file path while waiting", async () => {
+    const running = makeAgent({
+      status: AgentStatus.RUNNING,
+      sessionFilePath: "/tmp/old.db::ses_old",
+      sessionId: "ses_old",
+    });
+    const waiting = makeAgent({
+      status: AgentStatus.WAITING,
+      sessionFilePath: "/tmp/new.db::ses_new",
+      sessionId: "ses_new",
+    });
+    const manager = {
+      listAgents: vi
+        .fn<() => Promise<AgentInfo[]>>()
+        .mockResolvedValueOnce([running])
+        .mockResolvedValue([waiting]),
+    };
+    const adapter = {
+      getConversation: vi
+        .fn<(path: string) => ConversationMessage[]>()
+        .mockImplementation((path: string) => {
+          if (path.includes("ses_old")) {
+            return [makeMessage({ role: "user", content: "prompt" })];
+          }
+          return [
+            makeMessage({ role: "user", content: "prompt" }),
+            makeMessage({ role: "assistant", content: "SECOND-REPLY" }),
+          ];
+        }),
+    };
+    const emitted: ConversationMessage[] = [];
+
+    const result = await waitForAgentResponse({
+      manager,
+      adapter,
+      target: {
+        id: "repo-a",
+        name: "repo-a",
+        type: "opencode",
+        pid: 10,
+        sessionId: "ses_old",
+        sessionFilePath: "/tmp/old.db::ses_old",
+      },
+      initialMessageCount: 1,
+      options: { pollIntervalMs: 0, maxWaitMs: 1000 },
+      onAssistantMessage: (message) => emitted.push(message),
+    });
+
+    expect(emitted.map((message) => message.content)).toEqual(["SECOND-REPLY"]);
+    expect(result.sessionFilePath).toContain("ses_new");
+  });
+
+  it("does not exit early on a stale idle session while a new session may appear", async () => {
+    const waitingStale = makeAgent({
+      status: AgentStatus.WAITING,
+      sessionFilePath: "/tmp/db::ses_old",
+      sessionId: "ses_old",
+    });
+    const waitingNew = makeAgent({
+      status: AgentStatus.WAITING,
+      sessionFilePath: "/tmp/db::ses_new",
+      sessionId: "ses_new",
+    });
+    const manager = {
+      listAgents: vi
+        .fn<() => Promise<AgentInfo[]>>()
+        .mockResolvedValueOnce([waitingStale])
+        .mockResolvedValueOnce([waitingStale])
+        .mockResolvedValue([waitingNew]),
+    };
+    const adapter = {
+      getConversation: vi
+        .fn<(path: string) => ConversationMessage[]>()
+        .mockImplementation((path: string) => {
+          if (path.includes("ses_old")) {
+            return [
+              makeMessage({ role: "user", content: "old" }),
+              makeMessage({ role: "assistant", content: "PONG" }),
+            ];
+          }
+          return [
+            makeMessage({ role: "user", content: "new" }),
+            makeMessage({ role: "assistant", content: "PONG" }),
+          ];
+        }),
+    };
+
+    const result = await waitForAgentResponse({
+      manager,
+      adapter,
+      target: {
+        id: "repo-a",
+        name: "repo-a",
+        type: "opencode",
+        pid: 10,
+        sessionId: "ses_old",
+        sessionFilePath: "/tmp/db::ses_old",
+      },
+      initialMessageCount: 2,
+      options: { pollIntervalMs: 0, maxWaitMs: 5000 },
+      onAssistantMessage: () => {},
+    });
+
+    expect(result.sessionFilePath).toContain("ses_new");
+    expect(result.messages.at(-1)?.content).toBe("PONG");
   });
 
   it("keeps polling briefly when waiting status appears before assistant transcript output", async () => {

@@ -136,11 +136,21 @@ function findSameAgent(target: AgentSendWaitTarget, agents: AgentInfo[]): AgentI
   );
 }
 
+/** Index after the last user message so --wait does not replay earlier turns. */
+export function conversationBaselineForWait(conversation: ConversationMessage[]): number {
+  for (let index = conversation.length - 1; index >= 0; index -= 1) {
+    if (conversation[index].role === "user") {
+      return index + 1;
+    }
+  }
+  return 0;
+}
+
 function readNewAssistantMessages(
   adapter: Pick<AgentAdapter, "getConversation">,
   sessionFilePath: string,
   lastSeenCount: number,
-): { messages: ConversationMessage[]; nextSeenCount: number } {
+): { messages: ConversationMessage[]; nextSeenCount: number; conversation: ConversationMessage[] } {
   const conversation = adapter.getConversation(sessionFilePath, { verbose: false });
   const newMessages = conversation.slice(lastSeenCount);
   const assistantMessages = newMessages.filter(
@@ -150,6 +160,7 @@ function readNewAssistantMessages(
   return {
     messages: assistantMessages,
     nextSeenCount: conversation.length,
+    conversation,
   };
 }
 
@@ -163,12 +174,16 @@ export async function waitForAgentResponse(
   let emptyWaitingSince: number | null = null;
   const messages: ConversationMessage[] = [];
   const emptyWaitingGraceMs = options.emptyWaitingGraceMs ?? AGENT_SEND_WAIT_EMPTY_WAITING_GRACE_MS;
+  let sessionFilePath = target.sessionFilePath;
+  let sessionId = target.sessionId;
 
   while (Date.now() - startedAt < options.maxWaitMs) {
     let transcriptReadSucceeded = false;
+    let latestConversation: ConversationMessage[] = [];
     try {
-      const read = readNewAssistantMessages(adapter, target.sessionFilePath, lastSeenCount);
+      const read = readNewAssistantMessages(adapter, sessionFilePath, lastSeenCount);
       lastSeenCount = read.nextSeenCount;
+      latestConversation = read.conversation;
       transcriptReadSucceeded = true;
 
       for (const message of read.messages) {
@@ -186,6 +201,15 @@ export async function waitForAgentResponse(
       throw new Error(`Agent "${target.name}" is no longer running.`);
     }
 
+    if (agent.sessionFilePath && agent.sessionFilePath !== sessionFilePath) {
+      sessionFilePath = agent.sessionFilePath;
+      sessionId = agent.sessionId;
+      lastSeenCount = conversationBaselineForWait(
+        adapter.getConversation(sessionFilePath, { verbose: false }),
+      );
+      emptyWaitingSince = null;
+    }
+
     const hasAssistantOutput = messages.length > 0;
     const canCompleteOnStatus =
       agent.status === AgentStatus.WAITING ||
@@ -197,12 +221,24 @@ export async function waitForAgentResponse(
           agentName: target.name,
           agentType: target.type,
           pid: target.pid,
-          sessionId: target.sessionId,
-          sessionFilePath: target.sessionFilePath,
+          sessionId,
+          sessionFilePath,
           messages,
           finalStatus: agent.status,
           elapsedMs: Date.now() - startedAt,
         };
+      }
+
+      const staleCompletedSession =
+        Date.now() - startedAt < AGENT_SEND_WAIT_SESSION_FILE_GRACE_MS &&
+        latestConversation.length > 0 &&
+        latestConversation[latestConversation.length - 1]?.role === "assistant";
+      if (staleCompletedSession) {
+        emptyWaitingSince = null;
+        const elapsedMs = Date.now() - startedAt;
+        const remainingMs = options.maxWaitMs - elapsedMs;
+        await sleep(Math.min(options.pollIntervalMs, remainingMs));
+        continue;
       }
 
       emptyWaitingSince ??= Date.now();
@@ -218,8 +254,8 @@ export async function waitForAgentResponse(
         agentName: target.name,
         agentType: target.type,
         pid: target.pid,
-        sessionId: target.sessionId,
-        sessionFilePath: target.sessionFilePath,
+        sessionId,
+        sessionFilePath,
         messages,
         finalStatus: agent.status,
         elapsedMs: Date.now() - startedAt,
@@ -305,30 +341,55 @@ export async function sendToAgent({
     throw new Error("Wait mode was not prepared.");
   }
 
+  const agentsAfterSend = await manager.listAgents();
+  const agentAfterSend =
+    findSameAgent(
+      {
+        id,
+        name: agent.name,
+        type: agent.type,
+        pid: agent.pid,
+        sessionId: agent.sessionId,
+        sessionFilePath: agent.sessionFilePath ?? "",
+      },
+      agentsAfterSend,
+    ) ?? agent;
+
   // A freshly started agent may not have written its session file yet — it
   // only materializes once the harness writes its first entry. Poll for it
   // (bounded by --timeout or a short default grace) so the send we just made
   // is what triggers the file to appear.
   const sessionFilePath =
+    agentAfterSend.sessionFilePath ??
     waitPrep.sessionFilePath ??
-    (await waitForSessionFile(manager, agent, {
+    (await waitForSessionFile(manager, agentAfterSend, {
       pollIntervalMs: AGENT_SEND_WAIT_SESSION_FILE_POLL_INTERVAL_MS,
       maxWaitMs: Math.min(waitTimeout.maxWaitMs, AGENT_SEND_WAIT_SESSION_FILE_GRACE_MS),
       onStatus: writeWaitStatus,
     }));
-  const initialMessageCount =
-    waitPrep.initialMessageCount ??
-    waitPrep.adapter.getConversation(sessionFilePath, { verbose: false }).length;
+  let initialMessageCount = waitPrep.initialMessageCount;
+  if (
+    initialMessageCount !== undefined &&
+    waitPrep.sessionFilePath &&
+    waitPrep.sessionFilePath !== sessionFilePath
+  ) {
+    initialMessageCount = undefined;
+  }
+  if (initialMessageCount === undefined) {
+    initialMessageCount = conversationBaselineForWait(
+      waitPrep.adapter.getConversation(sessionFilePath, { verbose: false }),
+    );
+  }
 
   const waitResult = await waitForAgentResponse({
     manager,
     adapter: waitPrep.adapter,
     target: {
       id,
-      name: agent.name,
-      type: agent.type,
-      pid: agent.pid,
-      sessionId: agent.sessionId,
+      name: agentAfterSend.name,
+      type: agentAfterSend.type,
+      pid: agentAfterSend.pid,
+      sessionId: agentAfterSend.sessionId,
       sessionFilePath,
     },
     initialMessageCount,
