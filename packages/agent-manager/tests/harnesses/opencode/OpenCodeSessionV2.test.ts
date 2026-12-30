@@ -155,11 +155,11 @@ describe("OpenCode 2.x session_v2 / session_message", () => {
     expect(summaries.filter((s) => s.sessionId === "shared")).toHaveLength(1);
   });
 
-  it("does not mark waiting until assistant text is readable after idle succeeded", () => {
-    insertV2Session(db, { id: "ses_late", directory: "/repo", timeCreated: 1 });
+  it("marks tool-only turns waiting after idle succeeded without assistant text", () => {
+    insertV2Session(db, { id: "ses_tool", directory: "/repo", timeCreated: 1 });
     insertV2Message(db, {
       id: "ma",
-      sessionId: "ses_late",
+      sessionId: "ses_tool",
       type: "assistant",
       seq: 7,
       timeCreated: 1,
@@ -168,18 +168,56 @@ describe("OpenCode 2.x session_v2 / session_message", () => {
     });
     insertV2Message(db, {
       id: "mi",
-      sessionId: "ses_late",
+      sessionId: "ses_tool",
       type: "idle",
       seq: 13,
       timeCreated: 3,
       timeUpdated: 3,
       data: { outcome: "succeeded" },
     });
-    expect(parser.getSessionStats(db, "ses_late").lastAssistantCompleted).toBe(false);
     db.prepare(
       "INSERT INTO session_part (message_id, session_id, ordinal, type, data) VALUES (?, ?, ?, ?, ?)",
-    ).run("ma", "ses_late", 0, "text", JSON.stringify({ type: "text", text: "PONG" }));
-    expect(parser.getSessionStats(db, "ses_late").lastAssistantCompleted).toBe(true);
+    ).run("ma", "ses_tool", 0, "tool", JSON.stringify({ type: "tool", tool: "read_file" }));
+    const stats = parser.getSessionStats(db, "ses_tool");
+    expect(stats.lastAssistantCompleted).toBe(true);
+    const mapper = new OpenCodeAgentMapper(dbPath);
+    const agent = mapper.mapSessionToAgent(
+      { sessionId: "ses_tool", directory: "/repo", timeCreated: 1 },
+      stats,
+      { pid: 1, command: "opencode", cwd: "/repo" },
+    );
+    expect(agent.status).toBe("waiting");
+  });
+
+  it("marks empty assistant turns waiting after idle succeeded", () => {
+    insertV2Session(db, { id: "ses_empty", directory: "/repo", timeCreated: 1 });
+    insertV2Message(db, {
+      id: "ma",
+      sessionId: "ses_empty",
+      type: "assistant",
+      seq: 7,
+      timeCreated: 1,
+      timeUpdated: 2,
+      data: { time: { created: 1 }, content: [] },
+    });
+    insertV2Message(db, {
+      id: "mi",
+      sessionId: "ses_empty",
+      type: "idle",
+      seq: 13,
+      timeCreated: 3,
+      timeUpdated: 3,
+      data: { outcome: "succeeded" },
+    });
+    const stats = parser.getSessionStats(db, "ses_empty");
+    expect(stats.lastAssistantCompleted).toBe(true);
+    expect(
+      new OpenCodeAgentMapper(dbPath).mapSessionToAgent(
+        { sessionId: "ses_empty", directory: "/repo", timeCreated: 1 },
+        stats,
+        { pid: 1, command: "opencode", cwd: "/repo" },
+      ).status,
+    ).toBe("waiting");
   });
 
   it("maps failed and interrupted idle to waiting without completed assistant flag", () => {

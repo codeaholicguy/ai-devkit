@@ -106,12 +106,21 @@ fn stats_legacy_inner(db: &Connection, session_id: &str) -> Option<SessionStats>
     let (last_role, last_time_updated) = last
         .map(|(role, t)| (role, Some(t)))
         .unwrap_or((None, None));
+    let last_is_user = last_role.as_deref() == Some("user");
 
     Some(SessionStats {
         last_role,
         last_time_updated_ms: heartbeat.or(last_time_updated).unwrap_or(0),
-        last_assistant_completed: last_assistant.map(|(c, _)| c).unwrap_or(false),
-        last_assistant_errored: last_assistant.map(|(_, e)| e).unwrap_or(false),
+        last_assistant_completed: if last_is_user {
+            false
+        } else {
+            last_assistant.map(|(c, _)| c).unwrap_or(false)
+        },
+        last_assistant_errored: if last_is_user {
+            false
+        } else {
+            last_assistant.map(|(_, e)| e).unwrap_or(false)
+        },
         summary: match first_text {
             FirstText::Text(t) => t,
             _ => String::new(),
@@ -178,18 +187,8 @@ fn stats_v2_inner(db: &Connection, session_id: &str) -> Option<SessionStats> {
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or(Json::Null);
 
-    let (last_role, mut last_assistant_completed, last_assistant_errored) =
+    let (last_role, last_assistant_completed, last_assistant_errored) =
         v2_status_from_last(last_type.as_deref(), &last_json, &assistant_json);
-
-    if last_type.as_deref() == Some("idle") && last_assistant_completed {
-        if let Some((assistant_id, assistant_data)) = last_assistant.as_ref() {
-            if !assistant_message_has_text(db, session_id, assistant_id, assistant_data) {
-                last_assistant_completed = false;
-            }
-        } else {
-            last_assistant_completed = false;
-        }
-    }
 
     Some(SessionStats {
         last_role,
@@ -201,50 +200,6 @@ fn stats_v2_inner(db: &Connection, session_id: &str) -> Option<SessionStats> {
             _ => String::new(),
         },
     })
-}
-
-fn assistant_message_has_text(
-    db: &Connection,
-    session_id: &str,
-    message_id: &str,
-    data_json: &str,
-) -> bool {
-    let payload: Json = serde_json::from_str(data_json).unwrap_or(Json::Null);
-    if let Some(content) = payload.get("content").and_then(|c| c.as_array()) {
-        for item in content {
-            if item.get("type").and_then(|t| t.as_str()) == Some("text")
-                && item
-                    .get("text")
-                    .and_then(|t| t.as_str())
-                    .is_some_and(|t| !t.trim().is_empty())
-            {
-                return true;
-            }
-        }
-    }
-    let Ok(mut stmt) = db.prepare(
-        "SELECT data FROM session_part
-         WHERE session_id = ?1 AND message_id = ?2
-         ORDER BY ordinal ASC",
-    ) else {
-        return false;
-    };
-    let rows = stmt.query_map([session_id, message_id], |r| r.get::<_, String>(0));
-    if let Ok(rows) = rows {
-        for row in rows.flatten() {
-            if let Ok(part) = serde_json::from_str::<Json>(&row) {
-                if part.get("type").and_then(|t| t.as_str()) == Some("text")
-                    && part
-                        .get("text")
-                        .and_then(|t| t.as_str())
-                        .is_some_and(|t| !t.trim().is_empty())
-                {
-                    return true;
-                }
-            }
-        }
-    }
-    false
 }
 
 fn v2_status_from_last(
@@ -359,22 +314,37 @@ mod tests {
     }
 
     #[test]
-    fn idle_succeeded_requires_assistant_text_before_completed() {
+    fn idle_succeeded_without_text_still_completes_turn() {
         let db = v2_db();
         db.execute_batch(
-            "INSERT INTO session_v2 VALUES ('ses_late','/repo',1);
-             INSERT INTO session_message VALUES ('ma','ses_late','assistant',2,2,2,'{\"time\":{\"created\":2},\"content\":[]}');
-             INSERT INTO session_message VALUES ('mi','ses_late','idle',3,4,4,'{\"outcome\":\"succeeded\"}');",
+            "INSERT INTO session_v2 VALUES ('ses_empty','/repo',1);
+             INSERT INTO session_message VALUES ('ma','ses_empty','assistant',2,2,2,'{\"time\":{\"created\":2},\"content\":[]}');
+             INSERT INTO session_message VALUES ('mi','ses_empty','idle',3,4,4,'{\"outcome\":\"succeeded\"}');",
         )
         .unwrap();
-        let stats = get_session_stats(&db, "ses_late");
-        assert!(!stats.last_assistant_completed);
-        db.execute_batch(
-            "INSERT INTO session_part VALUES ('ma','ses_late',0,'text','{\"type\":\"text\",\"text\":\"PONG\"}');",
-        )
-        .unwrap();
-        let stats = get_session_stats(&db, "ses_late");
+        let stats = get_session_stats(&db, "ses_empty");
         assert!(stats.last_assistant_completed);
+        db.execute_batch(
+            "INSERT INTO session_part VALUES ('ma','ses_empty',0,'tool','{\"type\":\"tool\",\"tool\":\"read_file\"}');",
+        )
+        .unwrap();
+        assert!(get_session_stats(&db, "ses_empty").last_assistant_completed);
+    }
+
+    #[test]
+    fn legacy_errored_assistant_with_new_user_is_not_waiting() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE message (id TEXT, session_id TEXT, data TEXT, time_created INTEGER, time_updated INTEGER);
+             CREATE TABLE part (message_id TEXT, session_id TEXT, data TEXT, time_created INTEGER);
+             INSERT INTO message VALUES ('a1','s1','{\"role\":\"assistant\",\"time\":{\"error\":1}}',1,1);
+             INSERT INTO message VALUES ('u2','s1','{\"role\":\"user\"}',2,2);",
+        )
+        .unwrap();
+        let stats = get_session_stats(&conn, "s1");
+        assert_eq!(stats.last_role.as_deref(), Some("user"));
+        assert!(!stats.last_assistant_errored);
+        assert!(!stats.last_assistant_completed);
     }
 
     #[test]

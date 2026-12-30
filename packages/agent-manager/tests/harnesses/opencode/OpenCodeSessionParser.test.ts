@@ -51,6 +51,36 @@ describe("OpenCodeSessionParser", () => {
     });
   });
 
+  it("clears errored assistant flags when a newer user message is last", () => {
+    insertMessage(db, {
+      id: "msg-assistant",
+      sessionId: "sess-1",
+      role: "assistant",
+      timeCreated: 1000,
+      timeUpdated: 1000,
+    });
+    db.prepare("UPDATE message SET data = ? WHERE id = ?").run(
+      JSON.stringify({
+        role: "assistant",
+        time: { error: 1 },
+      }),
+      "msg-assistant",
+    );
+    insertMessage(db, {
+      id: "msg-user-2",
+      sessionId: "sess-1",
+      role: "user",
+      timeCreated: 2000,
+      timeUpdated: 2000,
+    });
+
+    expect(parser.getSessionStats(db, "sess-1")).toMatchObject({
+      lastRole: "user",
+      lastAssistantErrored: false,
+      lastAssistantCompleted: false,
+    });
+  });
+
   it("orders stats by message creation time, not metadata update time", () => {
     insertMessage(db, {
       id: "msg-user",

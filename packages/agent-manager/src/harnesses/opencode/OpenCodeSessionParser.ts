@@ -227,11 +227,14 @@ export class OpenCodeSessionParser {
             `)
         .get(sessionId);
 
+      const lastRole = last?.role ?? null;
       return {
-        lastRole: last?.role ?? null,
+        lastRole,
         lastTimeUpdated: heartbeat?.maxUpdated ?? last?.timeUpdated ?? 0,
-        lastAssistantCompleted: lastAssistant?.completed != null,
-        lastAssistantErrored: lastAssistant?.errored != null,
+        lastAssistantCompleted:
+          lastRole === "user" ? false : lastAssistant?.completed != null,
+        lastAssistantErrored:
+          lastRole === "user" ? false : lastAssistant?.errored != null,
         summary: first?.text?.trim() ?? "",
       };
     } catch {
@@ -283,22 +286,10 @@ export class OpenCodeSessionParser {
         lastAssistant ? JSON.parse(lastAssistant.data) : null,
       );
 
-      let lastAssistantCompleted = status.lastAssistantCompleted;
-      if (last?.type === "idle" && lastAssistantCompleted && lastAssistant) {
-        const payload = JSON.parse(lastAssistant.data) as OpenCodePartData & {
-          content?: unknown;
-        };
-        const items = this.loadAssistantItems(db, sessionId, lastAssistant.messageId, payload);
-        const hasText = items.some((item) => item.type === "text" && Boolean(item.text?.trim()));
-        if (!hasText) {
-          lastAssistantCompleted = false;
-        }
-      }
-
       return {
         lastRole: status.lastRole,
         lastTimeUpdated: heartbeat?.maxUpdated ?? last?.timeUpdated ?? 0,
-        lastAssistantCompleted,
+        lastAssistantCompleted: status.lastAssistantCompleted,
         lastAssistantErrored: status.lastAssistantErrored,
         summary: first?.text?.trim() ?? "",
       };

@@ -136,6 +136,16 @@ function findSameAgent(target: AgentSendWaitTarget, agents: AgentInfo[]): AgentI
   );
 }
 
+/** Index after the last user message so --wait does not replay earlier turns. */
+export function conversationBaselineForWait(conversation: ConversationMessage[]): number {
+  for (let index = conversation.length - 1; index >= 0; index -= 1) {
+    if (conversation[index].role === "user") {
+      return index + 1;
+    }
+  }
+  return 0;
+}
+
 function readNewAssistantMessages(
   adapter: Pick<AgentAdapter, "getConversation">,
   sessionFilePath: string,
@@ -316,10 +326,12 @@ export async function sendToAgent({
       maxWaitMs: Math.min(waitTimeout.maxWaitMs, AGENT_SEND_WAIT_SESSION_FILE_GRACE_MS),
       onStatus: writeWaitStatus,
     }));
-  // When the session file did not exist yet, seed from zero. A snapshot taken after
-  // the file appears can already include the assistant reply (fast vendors), which
-  // makes slice(lastSeenCount) miss the response we are waiting for.
-  const initialMessageCount = waitPrep.initialMessageCount ?? 0;
+  let initialMessageCount = waitPrep.initialMessageCount;
+  if (initialMessageCount === undefined) {
+    initialMessageCount = conversationBaselineForWait(
+      waitPrep.adapter.getConversation(sessionFilePath, { verbose: false }),
+    );
+  }
 
   const waitResult = await waitForAgentResponse({
     manager,
