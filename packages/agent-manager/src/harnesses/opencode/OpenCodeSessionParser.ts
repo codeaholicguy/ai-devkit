@@ -231,10 +231,8 @@ export class OpenCodeSessionParser {
       return {
         lastRole,
         lastTimeUpdated: heartbeat?.maxUpdated ?? last?.timeUpdated ?? 0,
-        lastAssistantCompleted:
-          lastRole === "user" ? false : lastAssistant?.completed != null,
-        lastAssistantErrored:
-          lastRole === "user" ? false : lastAssistant?.errored != null,
+        lastAssistantCompleted: lastRole === "user" ? false : lastAssistant?.completed != null,
+        lastAssistantErrored: lastRole === "user" ? false : lastAssistant?.errored != null,
         summary: first?.text?.trim() ?? "",
       };
     } catch {

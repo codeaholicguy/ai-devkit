@@ -61,17 +61,69 @@ export interface WaitForAgentResponseParams {
   ownSessionConfirmedAtWaitStart?: boolean;
   /** Transcript length before the prompt was sent; empty completion waits until this grows. */
   transcriptLengthBeforeSend: number;
+  /** Session file used when {@link transcriptLengthBeforeSend} was captured. */
+  transcriptSessionFilePath: string;
   options: AgentSendWaitOptions;
   onAssistantMessage: (message: ConversationMessage) => void;
   onStatus?: (message: string) => void;
+}
+
+/** True when `transcriptLengthBeforeSend` applies to reads from `sessionFilePathAtRead`. */
+export function transcriptLengthAppliesToSession(
+  transcriptSessionFilePath: string,
+  sessionFilePathAtRead: string,
+): boolean {
+  return (
+    transcriptSessionFilePath !== "" &&
+    sessionFilePathAtRead !== "" &&
+    transcriptSessionFilePath === sessionFilePathAtRead
+  );
 }
 
 /** True when the transcript grew after the send call (new turn row landed). */
 export function waitPromptVisibleInTranscript(
   transcriptLength: number,
   transcriptLengthBeforeSend: number,
+  transcriptSessionFilePath: string,
+  sessionFilePathAtRead: string,
 ): boolean {
+  if (!transcriptLengthAppliesToSession(transcriptSessionFilePath, sessionFilePathAtRead)) {
+    return transcriptLength > 0;
+  }
   return transcriptLength > transcriptLengthBeforeSend;
+}
+
+export function initialMessageCountForWait(
+  conversation: ConversationMessage[],
+  transcriptLengthBeforeSend: number,
+  transcriptSessionFilePath: string,
+  sessionPathAtWait: string,
+): number {
+  const baseline = conversationBaselineForWait(conversation);
+  if (!transcriptLengthAppliesToSession(transcriptSessionFilePath, sessionPathAtWait)) {
+    return baseline;
+  }
+  return Math.max(baseline, transcriptLengthBeforeSend);
+}
+
+export function ownSessionConfirmedAtWaitStart(
+  agent: Pick<AgentInfo, "type" | "status" | "sessionId" | "sessionFilePath">,
+  sessionPathAtWait: string,
+): boolean {
+  const pathBefore = agent.sessionFilePath ?? "";
+  if (!pathBefore || agent.sessionId.startsWith("pid-")) {
+    return false;
+  }
+  if (pathBefore !== sessionPathAtWait) {
+    return false;
+  }
+  if (
+    agent.type === "opencode" &&
+    ![AgentStatus.WAITING, AgentStatus.IDLE].includes(agent.status)
+  ) {
+    return false;
+  }
+  return true;
 }
 
 export interface SendReporter {
@@ -253,6 +305,8 @@ export async function waitForAgentResponse(
       const promptVisible = waitPromptVisibleInTranscript(
         latestConversation.length,
         transcriptLengthBeforeSend,
+        params.transcriptSessionFilePath,
+        sessionFilePath,
       );
       if (
         !promptVisible &&
@@ -338,9 +392,10 @@ export async function sendToAgent({
   }
 
   const waitPrep = wait ? prepareWaitMode(manager, agent) : undefined;
+  const transcriptSessionFilePath = agent.sessionFilePath ?? waitPrep?.sessionFilePath ?? "";
   const transcriptLengthBeforeSend =
-    wait && waitPrep?.sessionFilePath
-      ? waitPrep.adapter.getConversation(waitPrep.sessionFilePath, { verbose: false }).length
+    wait && transcriptSessionFilePath
+      ? waitPrep!.adapter.getConversation(transcriptSessionFilePath, { verbose: false }).length
       : 0;
   const sendFailed = await sendAgentPrompt(agent, prompt, {
     registry: sendRegistry,
@@ -399,9 +454,11 @@ export async function sendToAgent({
   const conversationAtWait = waitPrep.adapter.getConversation(sessionFilePath, {
     verbose: false,
   });
-  const initialMessageCount = Math.max(
-    conversationBaselineForWait(conversationAtWait),
+  const initialMessageCount = initialMessageCountForWait(
+    conversationAtWait,
     transcriptLengthBeforeSend,
+    transcriptSessionFilePath,
+    sessionFilePath,
   );
 
   const waitResult = await waitForAgentResponse({
@@ -417,8 +474,8 @@ export async function sendToAgent({
     },
     initialMessageCount,
     transcriptLengthBeforeSend,
-    ownSessionConfirmedAtWaitStart:
-      Boolean(agent.sessionFilePath) && !agent.sessionId.startsWith("pid-"),
+    transcriptSessionFilePath,
+    ownSessionConfirmedAtWaitStart: ownSessionConfirmedAtWaitStart(agent, sessionFilePath),
     options: {
       pollIntervalMs: AGENT_SEND_WAIT_POLL_INTERVAL_MS,
       maxWaitMs: waitTimeout.maxWaitMs,
