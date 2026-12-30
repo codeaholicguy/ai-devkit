@@ -396,8 +396,12 @@ export async function sendToAgent({
       maxWaitMs: Math.min(waitTimeout.maxWaitMs, AGENT_SEND_WAIT_SESSION_FILE_GRACE_MS),
       onStatus: writeWaitStatus,
     }));
-  const initialMessageCount = conversationBaselineForWait(
-    waitPrep.adapter.getConversation(sessionFilePath, { verbose: false }),
+  const conversationAtWait = waitPrep.adapter.getConversation(sessionFilePath, {
+    verbose: false,
+  });
+  const initialMessageCount = Math.max(
+    conversationBaselineForWait(conversationAtWait),
+    transcriptLengthBeforeSend,
   );
 
   const waitResult = await waitForAgentResponse({

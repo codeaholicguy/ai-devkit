@@ -617,9 +617,7 @@ describe("waitForAgentResponse", () => {
     });
 
     it("does not spin until maxWait when user is last but the prompt is already visible", async () => {
-      const conversation = [
-        makeMessage({ role: "user", content: "new" }),
-      ];
+      const conversation = [makeMessage({ role: "user", content: "new" })];
       const elapsed = await emptyWaitElapsed({
         type: "claude",
         conversation,
@@ -748,6 +746,44 @@ describe("waitForAgentResponse", () => {
   it("treats transcript growth as prompt visibility for second-send waits", () => {
     expect(waitPromptVisibleInTranscript(3, 2)).toBe(true);
     expect(waitPromptVisibleInTranscript(2, 2)).toBe(false);
+  });
+
+  it("does not replay a prior assistant when initialMessageCount respects transcriptLengthBeforeSend", async () => {
+    const waiting = makeAgent({ status: AgentStatus.WAITING });
+    const manager = {
+      listAgents: vi.fn<() => Promise<AgentInfo[]>>().mockResolvedValue([waiting]),
+    };
+    const conversation = [
+      makeMessage({ role: "user", content: "first" }),
+      makeMessage({ role: "assistant", content: "PONG" }),
+    ];
+    const adapter = {
+      getConversation: vi.fn<() => ConversationMessage[]>().mockReturnValue(conversation),
+    };
+    const emitted: ConversationMessage[] = [];
+    const baseline = conversationBaselineForWait(conversation);
+    expect(baseline).toBe(1);
+
+    const replay = await waitForAgentResponse({
+      manager,
+      adapter,
+      target: {
+        id: "repo-a",
+        name: "repo-a",
+        type: "opencode",
+        pid: 10,
+        sessionId: "ses_1",
+        sessionFilePath: "/tmp/opencode.db::ses_1",
+      },
+      initialMessageCount: Math.max(baseline, conversation.length),
+      transcriptLengthBeforeSend: conversation.length,
+      ownSessionConfirmedAtWaitStart: true,
+      options: { pollIntervalMs: 0, maxWaitMs: 1000, emptyWaitingGraceMs: 0 },
+      onAssistantMessage: (message) => emitted.push(message),
+    });
+
+    expect(emitted).toEqual([]);
+    expect(replay.messages).toEqual([]);
   });
 
   it("returns quickly on a confirmed session when the prompt is not in the slice yet", async () => {
