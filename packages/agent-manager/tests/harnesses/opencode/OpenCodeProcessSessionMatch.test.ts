@@ -110,6 +110,106 @@ describe("OpenCode process session assignment", () => {
     expect(assigned.get(20)).toBeUndefined();
   });
 
+  it("does not steal a late-created session from the process that prompted first (v2)", () => {
+    const procAStart = 10_000;
+    const procBStart = 12_000;
+    const sessionCreated = 60_000;
+
+    db.prepare("INSERT INTO session_v2 VALUES (?, ?, ?)").run("ses_late", "/repo", sessionCreated);
+    db.prepare(
+      "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    ).run(
+      "u-late",
+      "ses_late",
+      "user",
+      1,
+      sessionCreated,
+      sessionCreated,
+      '{"text":"Reply with exactly PONG"}',
+    );
+
+    const assigned = assignSessionsToProcesses(db, [
+      { pid: 1, cwd: "/repo", startTimeMs: procAStart },
+      { pid: 2, cwd: "/repo", startTimeMs: procBStart },
+    ]);
+
+    expect(assigned.get(1)).toBeUndefined();
+    expect(assigned.get(2)).toBeUndefined();
+  });
+
+  it("binds a late session to the process whose send hint matches the first user message (v2)", () => {
+    const procAStart = 10_000;
+    const procBStart = 12_000;
+    const sessionCreated = 60_000;
+    const sentAtMs = 59_500;
+
+    db.prepare("INSERT INTO session_v2 VALUES (?, ?, ?)").run("ses_late", "/repo", sessionCreated);
+    db.prepare(
+      "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    ).run(
+      "u-late",
+      "ses_late",
+      "user",
+      1,
+      sessionCreated,
+      sessionCreated,
+      '{"text":"Reply with exactly PONG"}',
+    );
+
+    const assigned = assignSessionsToProcesses(
+      db,
+      [
+        { pid: 1, cwd: "/repo", startTimeMs: procAStart },
+        { pid: 2, cwd: "/repo", startTimeMs: procBStart },
+      ],
+      {
+        sendHints: [
+          {
+            pid: 1,
+            cwd: "/repo",
+            prompt: "Reply with exactly PONG",
+            sentAtMs,
+          },
+        ],
+      },
+    );
+
+    expect(assigned.get(1)?.id).toBe("ses_late");
+    expect(assigned.get(2)).toBeUndefined();
+  });
+
+  it("does not steal a late-created session when two idle processes share a cwd (legacy)", () => {
+    db.exec(`
+      CREATE TABLE session (id TEXT, directory TEXT, time_created INTEGER);
+      CREATE TABLE message (id TEXT, session_id TEXT, data TEXT, time_created INTEGER, time_updated INTEGER);
+      CREATE TABLE part (id TEXT, message_id TEXT, session_id TEXT, data TEXT, time_created INTEGER);
+    `);
+    const sessionCreated = 60_000;
+    db.prepare("INSERT INTO session VALUES (?, ?, ?)").run("legacy-late", "/repo", sessionCreated);
+    db.prepare("INSERT INTO message VALUES (?, ?, ?, ?, ?)").run(
+      "m1",
+      "legacy-late",
+      '{"role":"user"}',
+      sessionCreated,
+      sessionCreated,
+    );
+    db.prepare("INSERT INTO part VALUES (?, ?, ?, ?, ?)").run(
+      "p1",
+      "m1",
+      "legacy-late",
+      '{"type":"text","text":"hello legacy"}',
+      sessionCreated,
+    );
+
+    const assigned = assignSessionsToProcesses(db, [
+      { pid: 1, cwd: "/repo", startTimeMs: 10_000 },
+      { pid: 2, cwd: "/repo", startTimeMs: 12_000 },
+    ]);
+
+    expect(assigned.get(1)).toBeUndefined();
+    expect(assigned.get(2)).toBeUndefined();
+  });
+
   it("keeps a resumed session when new activity happens after the process started", () => {
     const sessionCreated = 1_000;
     const processStart = 50_000;

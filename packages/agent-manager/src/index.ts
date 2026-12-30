@@ -64,6 +64,15 @@ export {
 export type { AgentRequest } from "./utils/agent-requests.js";
 export { readLatestAgentRequest, writeAgentRequest } from "./utils/agent-requests.js";
 
+export type { OpenCodeSendHint } from "./utils/opencode-send-hints.js";
+export {
+  normalizeOpenCodePrompt,
+  readOpenCodeSendHint,
+  readOpenCodeSendHintsForPids,
+  writeOpenCodeSendHint,
+  removeOpenCodeSendHint,
+} from "./utils/opencode-send-hints.js";
+
 export { AGENT_MODES } from "./durable/DurableAgent.js";
 export type { DurableProvider } from "./durable/DurableAgent.js";
 export { DurableAgentRepository } from "./durable/DurableAgentRepository.js";

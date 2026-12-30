@@ -18,6 +18,8 @@ import {
   AgentTerminalNotFoundError,
   TmuxUnavailableError,
 } from "./errors.js";
+import { writeOpenCodeSendHint } from "../utils/opencode-send-hints.js";
+import { homeDir } from "../harnesses/shared.js";
 
 export {
   AgentNameInUseError,
@@ -204,6 +206,7 @@ export async function sendAgentPrompt(
   const registryEntry = registry.lookup(agent.name);
   const runtime = resolveRuntimeForEntry(registryEntry, deps);
 
+  const sentAtMs = Date.now();
   await runtime.send(
     {
       agent,
@@ -215,6 +218,15 @@ export async function sendAgentPrompt(
       writer: deps.writer,
     },
   );
+
+  if (registryEntry?.type === "opencode" && registryEntry.cwd) {
+    writeOpenCodeSendHint(homeDir(), {
+      pid: agent.pid,
+      cwd: registryEntry.cwd,
+      prompt,
+      sentAtMs,
+    });
+  }
 }
 
 function resolveStartRuntime(

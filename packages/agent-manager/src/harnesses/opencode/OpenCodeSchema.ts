@@ -1,4 +1,9 @@
 import type Database from "better-sqlite3";
+import {
+  normalizeOpenCodePrompt,
+  OPENCODE_SEND_HINT_SLACK_MS,
+  type OpenCodeSendHint,
+} from "../../utils/opencode-send-hints.js";
 
 export interface OpenCodeSessionRow {
   id: string;
@@ -172,6 +177,193 @@ export interface OpenCodeProcessSessionProbe {
   startTimeMs: number;
 }
 
+export interface AssignOpenCodeSessionsOptions {
+  /** Prompts the CLI recently sent to a process (strongest session ownership signal). */
+  sendHints?: readonly OpenCodeSendHint[];
+}
+
+interface FirstUserMessage {
+  text: string;
+  timeMs: number;
+}
+
+function firstUserMessage(db: Database.Database, sessionId: string): FirstUserMessage | null {
+  if (sessionUsesV2Messages(db, sessionId) && hasTable(db, "session_message")) {
+    try {
+      const row = db
+        .prepare(
+          `SELECT json_extract(data, '$.text') AS text, time_created AS timeMs
+           FROM session_message
+           WHERE session_id = ? AND type = 'user'
+           ORDER BY seq ASC
+           LIMIT 1`,
+        )
+        .get(sessionId) as { text: string | null; timeMs: number } | undefined;
+      if (row?.text != null && row.text.length > 0) {
+        return { text: row.text, timeMs: row.timeMs };
+      }
+    } catch {
+      /* fall through */
+    }
+  }
+  if (hasTable(db, "part") && hasTable(db, "message")) {
+    try {
+      const row = db
+        .prepare(
+          `SELECT json_extract(p.data, '$.text') AS text, p.time_created AS timeMs
+           FROM part p
+           JOIN message m ON p.message_id = m.id
+           WHERE p.session_id = ?
+             AND json_extract(m.data, '$.role') = 'user'
+             AND json_extract(p.data, '$.type') = 'text'
+             AND json_extract(p.data, '$.text') IS NOT NULL
+           ORDER BY p.time_created ASC
+           LIMIT 1`,
+        )
+        .get(sessionId) as { text: string | null; timeMs: number } | undefined;
+      if (row?.text != null && row.text.length > 0) {
+        return { text: row.text, timeMs: row.timeMs };
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  return null;
+}
+
+function sessionCreatedAfterProcessStart(
+  candidate: SessionCandidate,
+  processStartMs: number,
+): boolean {
+  return candidate.timeCreated >= processStartMs;
+}
+
+function processesWithSessionCreatedAfterStart(
+  candidate: SessionCandidate,
+  procs: OpenCodeProcessSessionProbe[],
+  usedPids: Set<number>,
+): OpenCodeProcessSessionProbe[] {
+  return procs.filter(
+    (proc) =>
+      !usedPids.has(proc.pid) &&
+      sessionAttributableToProcess(candidate, proc.startTimeMs) &&
+      sessionCreatedAfterProcessStart(candidate, proc.startTimeMs),
+  );
+}
+
+function unassignedSessionsWithAttributableProcess(
+  candidates: SessionCandidate[],
+  procs: OpenCodeProcessSessionProbe[],
+  usedPids: Set<number>,
+  usedSessions: Set<string>,
+): number {
+  let count = 0;
+  for (const candidate of candidates) {
+    if (usedSessions.has(candidate.id)) continue;
+    const hasProc = procs.some(
+      (proc) =>
+        !usedPids.has(proc.pid) &&
+        sessionAttributableToProcess(candidate, proc.startTimeMs),
+    );
+    if (hasProc) count++;
+  }
+  return count;
+}
+
+function isUniqueClosestProcessForSession(
+  candidate: SessionCandidate,
+  proc: OpenCodeProcessSessionProbe,
+  competitors: OpenCodeProcessSessionProbe[],
+): boolean {
+  const targetDelta = Math.abs(candidate.timeCreated - proc.startTimeMs);
+  const competitorDeltas = competitors.map((p) =>
+    Math.abs(candidate.timeCreated - p.startTimeMs),
+  );
+  const minDelta = Math.min(...competitorDeltas);
+  if (targetDelta !== minDelta) return false;
+  return competitorDeltas.filter((d) => d === minDelta).length === 1;
+}
+
+function processMayClaimSessionByStartTime(
+  candidate: SessionCandidate,
+  proc: OpenCodeProcessSessionProbe,
+  procs: OpenCodeProcessSessionProbe[],
+  usedPids: Set<number>,
+  usedSessions: Set<string>,
+  candidates: SessionCandidate[],
+): boolean {
+  const competitors = processesWithSessionCreatedAfterStart(candidate, procs, usedPids);
+  if (competitors.length <= 1) return true;
+
+  if (
+    unassignedSessionsWithAttributableProcess(candidates, procs, usedPids, usedSessions) < 2
+  ) {
+    return false;
+  }
+
+  return isUniqueClosestProcessForSession(candidate, proc, competitors);
+}
+
+function assignBySendHints(
+  db: Database.Database,
+  procs: OpenCodeProcessSessionProbe[],
+  candidates: SessionCandidate[],
+  hints: readonly OpenCodeSendHint[],
+): Map<number, OpenCodeSessionRow> {
+  const assigned = new Map<number, OpenCodeSessionRow>();
+  const usedPids = new Set<number>();
+  const usedSessions = new Set<string>();
+  const firstUserCache = new Map<string, FirstUserMessage | null>();
+
+  const sortedHints = [...hints].sort((a, b) => a.sentAtMs - b.sentAtMs || a.pid - b.pid);
+
+  for (const hint of sortedHints) {
+    if (usedPids.has(hint.pid)) continue;
+    const proc = procs.find((p) => p.pid === hint.pid && p.cwd === hint.cwd);
+    if (!proc || usedPids.has(proc.pid)) continue;
+
+    const normalizedHint = normalizeOpenCodePrompt(hint.prompt);
+    const matches: Array<{ candidate: SessionCandidate; deltaMs: number }> = [];
+
+    for (const candidate of candidates) {
+      if (usedSessions.has(candidate.id)) continue;
+      if (!sessionAttributableToProcess(candidate, proc.startTimeMs)) continue;
+
+      let first = firstUserCache.get(candidate.id);
+      if (first === undefined) {
+        first = firstUserMessage(db, candidate.id);
+        firstUserCache.set(candidate.id, first);
+      }
+      if (!first) continue;
+      if (normalizeOpenCodePrompt(first.text) !== normalizedHint) continue;
+      if (first.timeMs < hint.sentAtMs - OPENCODE_SEND_HINT_SLACK_MS) continue;
+
+      matches.push({
+        candidate,
+        deltaMs: Math.abs(first.timeMs - hint.sentAtMs),
+      });
+    }
+
+    if (matches.length === 0) continue;
+
+    matches.sort((a, b) => a.deltaMs - b.deltaMs || a.candidate.timeCreated - b.candidate.timeCreated);
+    const bestDelta = matches[0]!.deltaMs;
+    const tied = matches.filter((m) => m.deltaMs === bestDelta);
+    if (tied.length !== 1) continue;
+
+    const winner = tied[0]!.candidate;
+    usedPids.add(proc.pid);
+    usedSessions.add(winner.id);
+    assigned.set(proc.pid, {
+      id: winner.id,
+      directory: winner.directory,
+      timeCreated: winner.timeCreated,
+    });
+  }
+
+  return assigned;
+}
+
 /**
  * Greedy 1:1 assignment of OpenCode sessions to processes in the same directory.
  * Avoids pinning a new process to an older session that finished before it started.
@@ -179,6 +371,7 @@ export interface OpenCodeProcessSessionProbe {
 export function assignSessionsToProcesses(
   db: Database.Database,
   processes: OpenCodeProcessSessionProbe[],
+  options: AssignOpenCodeSessionsOptions = {},
 ): Map<number, OpenCodeSessionRow> {
   const byCwd = new Map<string, OpenCodeProcessSessionProbe[]>();
   for (const proc of processes) {
@@ -188,8 +381,17 @@ export function assignSessionsToProcesses(
   }
 
   const assigned = new Map<number, OpenCodeSessionRow>();
+  const hints = options.sendHints ?? [];
+
   for (const [cwd, procs] of byCwd) {
     const candidates = listCandidatesForDirectory(db, cwd);
+    const cwdHints = hints.filter((h) => h.cwd === cwd);
+    const hinted = assignBySendHints(db, procs, candidates, cwdHints);
+    for (const [pid, row] of hinted) assigned.set(pid, row);
+
+    const usedPids = new Set(hinted.keys());
+    const usedSessions = new Set([...hinted.values()].map((r) => r.id));
+
     const pairs: Array<{
       proc: OpenCodeProcessSessionProbe;
       candidate: SessionCandidate;
@@ -197,8 +399,22 @@ export function assignSessionsToProcesses(
     }> = [];
 
     for (const proc of procs) {
+      if (usedPids.has(proc.pid)) continue;
       for (const candidate of candidates) {
+        if (usedSessions.has(candidate.id)) continue;
         if (!sessionAttributableToProcess(candidate, proc.startTimeMs)) continue;
+        if (
+          !processMayClaimSessionByStartTime(
+            candidate,
+            proc,
+            procs,
+            usedPids,
+            usedSessions,
+            candidates,
+          )
+        ) {
+          continue;
+        }
         pairs.push({
           proc,
           candidate,
@@ -209,10 +425,20 @@ export function assignSessionsToProcesses(
 
     pairs.sort((a, b) => a.deltaMs - b.deltaMs || a.candidate.timeCreated - b.candidate.timeCreated);
 
-    const usedPids = new Set<number>();
-    const usedSessions = new Set<string>();
     for (const { proc, candidate } of pairs) {
       if (usedPids.has(proc.pid) || usedSessions.has(candidate.id)) continue;
+      if (
+        !processMayClaimSessionByStartTime(
+          candidate,
+          proc,
+          procs,
+          usedPids,
+          usedSessions,
+          candidates,
+        )
+      ) {
+        continue;
+      }
       usedPids.add(proc.pid);
       usedSessions.add(candidate.id);
       assigned.set(proc.pid, {

@@ -3,6 +3,8 @@
 use rusqlite::Connection;
 use std::collections::{HashMap, HashSet};
 
+use super::hints::{normalize_opencode_prompt, OpenCodeSendHint, SEND_HINT_SLACK_MS};
+
 #[derive(Debug, Clone)]
 pub struct SessionRow {
     pub session_id: String,
@@ -195,10 +197,220 @@ fn session_attributable_to_process(c: &SessionCandidate, process_start_ms: i64) 
     c.activity_ms >= process_start_ms
 }
 
+#[derive(Clone)]
+struct FirstUserMessage {
+    text: String,
+    time_ms: i64,
+}
+
+fn first_user_message(conn: &Connection, session_id: &str) -> Option<FirstUserMessage> {
+    if session_uses_v2_messages(conn, session_id) && has_table(conn, "session_message") {
+        if let Ok(row) = conn.query_row(
+            "SELECT json_extract(data, '$.text') AS text, time_created AS timeMs
+             FROM session_message
+             WHERE session_id = ?1 AND type = 'user'
+             ORDER BY seq ASC
+             LIMIT 1",
+            [session_id],
+            |r| {
+                let text: Option<String> = r.get(0)?;
+                let time_ms: i64 = r.get(1)?;
+                Ok((text, time_ms))
+            },
+        ) {
+            if let (Some(text), time_ms) = row {
+                if !text.is_empty() {
+                    return Some(FirstUserMessage { text, time_ms });
+                }
+            }
+        }
+    }
+    if has_table(conn, "part") && has_table(conn, "message") {
+        if let Ok(row) = conn.query_row(
+            "SELECT json_extract(p.data, '$.text') AS text, p.time_created AS timeMs
+             FROM part p
+             JOIN message m ON p.message_id = m.id
+             WHERE p.session_id = ?1
+               AND json_extract(m.data, '$.role') = 'user'
+               AND json_extract(p.data, '$.type') = 'text'
+               AND json_extract(p.data, '$.text') IS NOT NULL
+             ORDER BY p.time_created ASC
+             LIMIT 1",
+            [session_id],
+            |r| {
+                let text: Option<String> = r.get(0)?;
+                let time_ms: i64 = r.get(1)?;
+                Ok((text, time_ms))
+            },
+        ) {
+            if let (Some(text), time_ms) = row {
+                if !text.is_empty() {
+                    return Some(FirstUserMessage { text, time_ms });
+                }
+            }
+        }
+    }
+    None
+}
+
+fn session_created_after_process_start(c: &SessionCandidate, process_start_ms: i64) -> bool {
+    c.row.time_created_ms >= process_start_ms
+}
+
+fn processes_with_session_created_after_start(
+    c: &SessionCandidate,
+    procs: &[(i64, i64)],
+    used_pids: &HashSet<i64>,
+) -> Vec<(i64, i64)> {
+    procs
+        .iter()
+        .copied()
+        .filter(|(pid, start_ms)| {
+            !used_pids.contains(pid)
+                && session_attributable_to_process(c, *start_ms)
+                && session_created_after_process_start(c, *start_ms)
+        })
+        .collect()
+}
+
+fn unassigned_sessions_with_attributable_process(
+    candidates: &[SessionCandidate],
+    procs: &[(i64, i64)],
+    used_pids: &HashSet<i64>,
+    used_sessions: &HashSet<String>,
+) -> usize {
+    candidates
+        .iter()
+        .filter(|c| {
+            !used_sessions.contains(&c.row.session_id)
+                && procs.iter().any(|(pid, start_ms)| {
+                    !used_pids.contains(pid) && session_attributable_to_process(c, *start_ms)
+                })
+        })
+        .count()
+}
+
+fn is_unique_closest_process_for_session(
+    c: &SessionCandidate,
+    start_ms: i64,
+    competitors: &[(i64, i64)],
+) -> bool {
+    let target_delta = (c.row.time_created_ms - start_ms).abs();
+    let mut competitor_deltas: Vec<i64> = competitors
+        .iter()
+        .map(|(_, s)| (c.row.time_created_ms - s).abs())
+        .collect();
+    let min_delta = *competitor_deltas.iter().min().unwrap_or(&target_delta);
+    if target_delta != min_delta {
+        return false;
+    }
+    competitor_deltas.retain(|d| *d == min_delta);
+    competitor_deltas.len() == 1
+}
+
+fn process_may_claim_session_by_start_time(
+    c: &SessionCandidate,
+    pid: i64,
+    start_ms: i64,
+    procs: &[(i64, i64)],
+    used_pids: &HashSet<i64>,
+    used_sessions: &HashSet<String>,
+    candidates: &[SessionCandidate],
+) -> bool {
+    let competitors = processes_with_session_created_after_start(c, procs, used_pids);
+    if competitors.len() <= 1 {
+        return true;
+    }
+    if unassigned_sessions_with_attributable_process(candidates, procs, used_pids, used_sessions) < 2 {
+        return false;
+    }
+    is_unique_closest_process_for_session(c, start_ms, &competitors)
+        && competitors.iter().any(|(p, _)| *p == pid)
+}
+
+fn assign_by_send_hints(
+    conn: &Connection,
+    procs: &[(i64, i64)],
+    candidates: &[SessionCandidate],
+    hints: &[OpenCodeSendHint],
+) -> HashMap<i64, SessionRow> {
+    let mut assigned = HashMap::new();
+    let mut used_pids = HashSet::new();
+    let mut used_sessions = HashSet::new();
+    let mut first_user_cache: HashMap<String, Option<FirstUserMessage>> = HashMap::new();
+
+    let mut sorted_hints: Vec<&OpenCodeSendHint> = hints.iter().collect();
+    sorted_hints.sort_by(|a, b| {
+        a.sent_at_ms
+            .cmp(&b.sent_at_ms)
+            .then(a.pid.cmp(&b.pid))
+    });
+
+    for hint in sorted_hints {
+        if used_pids.contains(&hint.pid) {
+            continue;
+        }
+        let Some((_, start_ms)) = procs.iter().find(|(pid, _)| *pid == hint.pid) else {
+            continue;
+        };
+
+        let normalized_hint = normalize_opencode_prompt(&hint.prompt);
+        let mut matches: Vec<(&SessionCandidate, i64)> = Vec::new();
+
+        for c in candidates {
+            if used_sessions.contains(&c.row.session_id) {
+                continue;
+            }
+            if !session_attributable_to_process(c, *start_ms) {
+                continue;
+            }
+            let first = match first_user_cache.get(&c.row.session_id) {
+                Some(v) => v.clone(),
+                None => {
+                    let v = first_user_message(conn, &c.row.session_id);
+                    first_user_cache.insert(c.row.session_id.clone(), v.clone());
+                    v
+                }
+            };
+            let Some(first) = first else {
+                continue;
+            };
+            if normalize_opencode_prompt(&first.text) != normalized_hint {
+                continue;
+            }
+            if first.time_ms < hint.sent_at_ms - SEND_HINT_SLACK_MS {
+                continue;
+            }
+            matches.push((c, (first.time_ms - hint.sent_at_ms).abs()));
+        }
+
+        if matches.is_empty() {
+            continue;
+        }
+        matches.sort_by(|a, b| {
+            a.1.cmp(&b.1)
+                .then(a.0.row.time_created_ms.cmp(&b.0.row.time_created_ms))
+        });
+        let best_delta = matches[0].1;
+        let tied: Vec<_> = matches.iter().filter(|(_, d)| *d == best_delta).collect();
+        if tied.len() != 1 {
+            continue;
+        }
+
+        let winner = tied[0].0;
+        used_pids.insert(hint.pid);
+        used_sessions.insert(winner.row.session_id.clone());
+        assigned.insert(hint.pid, winner.row.clone());
+    }
+
+    assigned
+}
+
 /// Greedy 1:1 pairing of processes to sessions in the same directory.
 pub fn assign_sessions_to_processes(
     conn: &Connection,
     processes: &[(i64, String, i64)],
+    send_hints: &[OpenCodeSendHint],
 ) -> std::collections::HashMap<i64, SessionRow> {
     use std::collections::{HashMap, HashSet};
     let mut by_cwd: HashMap<String, Vec<(i64, i64)>> = HashMap::new();
@@ -215,10 +427,43 @@ pub fn assign_sessions_to_processes(
     let mut out = HashMap::new();
     for (cwd, procs) in by_cwd {
         let candidates = list_candidates_for_directory(conn, &cwd);
+        let cwd_hints: Vec<OpenCodeSendHint> = send_hints
+            .iter()
+            .filter(|h| h.cwd == cwd)
+            .cloned()
+            .collect();
+        let hinted = assign_by_send_hints(conn, &procs, &candidates, &cwd_hints);
+        for (pid, row) in &hinted {
+            out.insert(*pid, row.clone());
+        }
+
+        let mut used_pids: HashSet<i64> = hinted.keys().copied().collect();
+        let mut used_sessions: HashSet<String> = hinted
+            .values()
+            .map(|r| r.session_id.clone())
+            .collect();
+
         let mut pairs: Vec<Pair<'_>> = Vec::new();
         for (pid, start_ms) in &procs {
+            if used_pids.contains(pid) {
+                continue;
+            }
             for c in &candidates {
+                if used_sessions.contains(&c.row.session_id) {
+                    continue;
+                }
                 if !session_attributable_to_process(c, *start_ms) {
+                    continue;
+                }
+                if !process_may_claim_session_by_start_time(
+                    c,
+                    *pid,
+                    *start_ms,
+                    &procs,
+                    &used_pids,
+                    &used_sessions,
+                    &candidates,
+                ) {
                     continue;
                 }
                 pairs.push(Pair {
@@ -234,10 +479,24 @@ pub fn assign_sessions_to_processes(
                 .then(a.candidate.row.time_created_ms.cmp(&b.candidate.row.time_created_ms))
         });
 
-        let mut used_pids = HashSet::new();
-        let mut used_sessions = HashSet::new();
         for pair in pairs {
             if used_pids.contains(&pair.pid) || used_sessions.contains(&pair.candidate.row.session_id) {
+                continue;
+            }
+            let (_, start_ms) = procs
+                .iter()
+                .find(|(p, _)| *p == pair.pid)
+                .copied()
+                .unwrap_or((pair.pid, 0));
+            if !process_may_claim_session_by_start_time(
+                pair.candidate,
+                pair.pid,
+                start_ms,
+                &procs,
+                &used_pids,
+                &used_sessions,
+                &candidates,
+            ) {
                 continue;
             }
             used_pids.insert(pair.pid);
@@ -432,7 +691,7 @@ mod tests {
              INSERT INTO session_message VALUES ('nu','ses_new','user',1,21100,21100,'{}');",
         )
         .unwrap();
-        let assigned = assign_sessions_to_processes(&conn, &[(100, "/repo".into(), 20_000)]);
+        let assigned = assign_sessions_to_processes(&conn, &[(100, "/repo".into(), 20_000)], &[]);
         assert_eq!(assigned.get(&100).map(|r| r.session_id.as_str()), Some("ses_new"));
     }
 
@@ -452,6 +711,7 @@ mod tests {
         let assigned = assign_sessions_to_processes(
             &conn,
             &[(1, "/repo".into(), 11_000), (2, "/repo".into(), 20_000)],
+            &[],
         );
         assert_eq!(assigned.get(&1).map(|r| r.session_id.as_str()), Some("ses_a"));
         assert!(!assigned.contains_key(&2));
@@ -472,6 +732,7 @@ mod tests {
         let assigned = assign_sessions_to_processes(
             &conn,
             &[(10, "/repo".into(), 11_000), (20, "/repo".into(), 30_000)],
+            &[],
         );
         assert_eq!(
             assigned.get(&10).map(|r| r.session_id.as_str()),
@@ -492,11 +753,62 @@ mod tests {
              INSERT INTO session_message VALUES ('ru','ses_resume','user',1,55000,55000,'{\"text\":\"go\"}');",
         )
         .unwrap();
-        let assigned = assign_sessions_to_processes(&conn, &[(77, "/repo".into(), 50_000)]);
+        let assigned = assign_sessions_to_processes(&conn, &[(77, "/repo".into(), 50_000)], &[]);
         assert_eq!(
             assigned.get(&77).map(|r| r.session_id.as_str()),
             Some("ses_resume")
         );
+    }
+
+    #[test]
+    fn late_session_not_stolen_by_idle_neighbor() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session_v2 (id TEXT, directory TEXT, time_created INTEGER);
+             CREATE TABLE session_message (
+               id TEXT, session_id TEXT, type TEXT, seq INTEGER,
+               time_created INTEGER, time_updated INTEGER, data TEXT);
+             INSERT INTO session_v2 VALUES ('ses_late','/repo',60000);
+             INSERT INTO session_message VALUES ('u','ses_late','user',1,60000,60000,'{\"text\":\"Reply with exactly PONG\"}');",
+        )
+        .unwrap();
+        let assigned = assign_sessions_to_processes(
+            &conn,
+            &[(1, "/repo".into(), 10_000), (2, "/repo".into(), 12_000)],
+            &[],
+        );
+        assert!(!assigned.contains_key(&1));
+        assert!(!assigned.contains_key(&2));
+    }
+
+    #[test]
+    fn late_session_bound_by_send_hint() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session_v2 (id TEXT, directory TEXT, time_created INTEGER);
+             CREATE TABLE session_message (
+               id TEXT, session_id TEXT, type TEXT, seq INTEGER,
+               time_created INTEGER, time_updated INTEGER, data TEXT);
+             INSERT INTO session_v2 VALUES ('ses_late','/repo',60000);
+             INSERT INTO session_message VALUES ('u','ses_late','user',1,60000,60000,'{\"text\":\"Reply with exactly PONG\"}');",
+        )
+        .unwrap();
+        let hints = vec![OpenCodeSendHint {
+            pid: 1,
+            cwd: "/repo".into(),
+            prompt: "Reply with exactly PONG".into(),
+            sent_at_ms: 59_500,
+        }];
+        let assigned = assign_sessions_to_processes(
+            &conn,
+            &[(1, "/repo".into(), 10_000), (2, "/repo".into(), 12_000)],
+            &hints,
+        );
+        assert_eq!(
+            assigned.get(&1).map(|r| r.session_id.as_str()),
+            Some("ses_late")
+        );
+        assert!(!assigned.contains_key(&2));
     }
 
     #[test]

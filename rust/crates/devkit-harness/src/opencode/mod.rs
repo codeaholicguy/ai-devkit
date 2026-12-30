@@ -7,6 +7,7 @@
 //! come from `session_message` or legacy message+part queries. Missing db,
 //! cwd, or session row → process-only fallback.
 
+mod hints;
 mod locator;
 mod parser;
 mod schema;
@@ -129,7 +130,11 @@ impl HarnessAdapter for OpenCodeAdapter {
                 ))
             })
             .collect();
-        let assigned = schema::assign_sessions_to_processes(&db, &probes);
+        let send_hints = hints::read_send_hints_for_pids(
+            ctx.home,
+            &probes.iter().map(|(pid, _, _)| *pid).collect::<Vec<_>>(),
+        );
+        let assigned = schema::assign_sessions_to_processes(&db, &probes, &send_hints);
 
         let mut agents = Vec::new();
         for proc in processes {

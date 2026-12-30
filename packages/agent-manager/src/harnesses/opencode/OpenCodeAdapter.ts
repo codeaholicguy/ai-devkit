@@ -24,7 +24,8 @@ import type {
 import { OpenCodeAgentMapper } from "./OpenCodeAgentMapper.js";
 import { OpenCodeSessionLocator } from "./OpenCodeSessionLocator.js";
 import { OpenCodeSessionParser } from "./OpenCodeSessionParser.js";
-import { findHarnessProcesses, matchesExecutable } from "../shared.js";
+import { readOpenCodeSendHintsForPids } from "../../utils/opencode-send-hints.js";
+import { findHarnessProcesses, homeDir, matchesExecutable } from "../shared.js";
 
 const SESSION_REF_SEP = "::";
 
@@ -70,7 +71,11 @@ export class OpenCodeAdapter implements AgentAdapter {
     const db = this.locator.openDb();
     if (!db) return processes.map((process) => this.mapper.mapProcessOnlyAgent(process));
 
-    const sessionByPid = this.locator.assignSessionsToProcesses(db, processes);
+    const hints = readOpenCodeSendHintsForPids(
+      homeDir(),
+      processes.map((proc) => proc.pid),
+    );
+    const sessionByPid = this.locator.assignSessionsToProcesses(db, processes, hints);
 
     const agents: AgentInfo[] = [];
     for (const proc of processes) {

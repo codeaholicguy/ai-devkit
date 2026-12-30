@@ -10,6 +10,7 @@ import {
   listAllSessions,
 } from "./OpenCodeSchema.js";
 import type { ProcessInfo } from "../../adapters/AgentAdapter.js";
+import type { OpenCodeSendHint } from "../../utils/opencode-send-hints.js";
 import { homeDir } from "../shared.js";
 
 const SESSION_REF_SEP = "::";
@@ -79,6 +80,7 @@ export class OpenCodeSessionLocator {
   assignSessionsToProcesses(
     db: Database.Database,
     processes: ProcessInfo[],
+    sendHints: readonly OpenCodeSendHint[] = [],
   ): Map<number, OpenCodeSession> {
     const probes = processes
       .filter((proc): proc is ProcessInfo & { cwd: string; startTime: Date } =>
@@ -90,7 +92,7 @@ export class OpenCodeSessionLocator {
         startTimeMs: proc.startTime.getTime(),
       }));
 
-    const rows = assignSessionsToProcesses(db, probes);
+    const rows = assignSessionsToProcesses(db, probes, { sendHints });
     const out = new Map<number, OpenCodeSession>();
     for (const [pid, row] of rows) {
       out.set(pid, {
