@@ -29,6 +29,12 @@ export interface AgentSendWaitTarget {
   sessionFilePath: string;
 }
 
+function traceAgentSendWait(message: string): void {
+  if (process.env.AI_DEVKIT_AGENT_SEND_TRACE === "1") {
+    process.stderr.write(`[agent-send-wait] ${message}\n`);
+  }
+}
+
 export interface AgentSendWaitOptions {
   pollIntervalMs: number;
   maxWaitMs: number;
@@ -173,11 +179,17 @@ export async function waitForAgentResponse(
   let emptyWaitingSince: number | null = null;
   const messages: ConversationMessage[] = [];
   const emptyWaitingGraceMs = options.emptyWaitingGraceMs ?? AGENT_SEND_WAIT_EMPTY_WAITING_GRACE_MS;
+  let sessionFilePath = target.sessionFilePath;
+  let sessionId = target.sessionId;
+
+  traceAgentSendWait(
+    `wait start agent=${target.name} pid=${target.pid} sessionId=${sessionId} path=${sessionFilePath} baseline=${initialMessageCount}`,
+  );
 
   while (Date.now() - startedAt < options.maxWaitMs) {
     let transcriptReadSucceeded = false;
     try {
-      const read = readNewAssistantMessages(adapter, target.sessionFilePath, lastSeenCount);
+      const read = readNewAssistantMessages(adapter, sessionFilePath, lastSeenCount);
       lastSeenCount = read.nextSeenCount;
       transcriptReadSucceeded = true;
 
@@ -196,6 +208,22 @@ export async function waitForAgentResponse(
       throw new Error(`Agent "${target.name}" is no longer running.`);
     }
 
+    if (agent.sessionFilePath && agent.sessionFilePath !== sessionFilePath) {
+      traceAgentSendWait(
+        `poll session switch agent=${target.name} pid=${target.pid} ${sessionFilePath} -> ${agent.sessionFilePath}`,
+      );
+      sessionFilePath = agent.sessionFilePath;
+      sessionId = agent.sessionId;
+      lastSeenCount = conversationBaselineForWait(
+        adapter.getConversation(sessionFilePath, { verbose: false }),
+      );
+      emptyWaitingSince = null;
+    }
+
+    traceAgentSendWait(
+      `poll agent=${target.name} pid=${target.pid} status=${agent.status} sessionId=${agent.sessionId} path=${agent.sessionFilePath ?? sessionFilePath} seen=${lastSeenCount} msgs=${messages.length} elapsedMs=${Date.now() - startedAt}`,
+    );
+
     const hasAssistantOutput = messages.length > 0;
     const canCompleteOnStatus =
       agent.status === AgentStatus.WAITING ||
@@ -203,12 +231,15 @@ export async function waitForAgentResponse(
 
     if (canCompleteOnStatus && transcriptReadSucceeded) {
       if (messages.length > 0) {
+        traceAgentSendWait(
+          `wait end agent=${target.name} pid=${target.pid} sessionId=${sessionId} path=${sessionFilePath} status=${agent.status} msgs=${messages.length}`,
+        );
         return {
           agentName: target.name,
           agentType: target.type,
           pid: target.pid,
-          sessionId: target.sessionId,
-          sessionFilePath: target.sessionFilePath,
+          sessionId,
+          sessionFilePath,
           messages,
           finalStatus: agent.status,
           elapsedMs: Date.now() - startedAt,
@@ -224,12 +255,15 @@ export async function waitForAgentResponse(
       }
 
       onStatus?.(`Agent "${target.name}" returned to waiting without assistant output.`);
+      traceAgentSendWait(
+        `wait end empty agent=${target.name} pid=${target.pid} sessionId=${sessionId} path=${sessionFilePath} status=${agent.status}`,
+      );
       return {
         agentName: target.name,
         agentType: target.type,
         pid: target.pid,
-        sessionId: target.sessionId,
-        sessionFilePath: target.sessionFilePath,
+        sessionId,
+        sessionFilePath,
         messages,
         finalStatus: agent.status,
         elapsedMs: Date.now() - startedAt,
@@ -315,33 +349,59 @@ export async function sendToAgent({
     throw new Error("Wait mode was not prepared.");
   }
 
+  const agentsAfterSend = await manager.listAgents();
+  const agentAfterSend =
+    findSameAgent(
+      {
+        id,
+        name: agent.name,
+        type: agent.type,
+        pid: agent.pid,
+        sessionId: agent.sessionId,
+        sessionFilePath: agent.sessionFilePath ?? "",
+      },
+      agentsAfterSend,
+    ) ?? agent;
+
   // A freshly started agent may not have written its session file yet — it
   // only materializes once the harness writes its first entry. Poll for it
   // (bounded by --timeout or a short default grace) so the send we just made
   // is what triggers the file to appear.
   const sessionFilePath =
+    agentAfterSend.sessionFilePath ??
     waitPrep.sessionFilePath ??
-    (await waitForSessionFile(manager, agent, {
+    (await waitForSessionFile(manager, agentAfterSend, {
       pollIntervalMs: AGENT_SEND_WAIT_SESSION_FILE_POLL_INTERVAL_MS,
       maxWaitMs: Math.min(waitTimeout.maxWaitMs, AGENT_SEND_WAIT_SESSION_FILE_GRACE_MS),
       onStatus: writeWaitStatus,
     }));
   let initialMessageCount = waitPrep.initialMessageCount;
+  if (
+    initialMessageCount !== undefined &&
+    waitPrep.sessionFilePath &&
+    waitPrep.sessionFilePath !== sessionFilePath
+  ) {
+    initialMessageCount = undefined;
+  }
   if (initialMessageCount === undefined) {
     initialMessageCount = conversationBaselineForWait(
       waitPrep.adapter.getConversation(sessionFilePath, { verbose: false }),
     );
   }
 
+  traceAgentSendWait(
+    `prepare agent=${agentAfterSend.name} pid=${agentAfterSend.pid} sessionId=${agentAfterSend.sessionId} path=${sessionFilePath} baseline=${initialMessageCount}`,
+  );
+
   const waitResult = await waitForAgentResponse({
     manager,
     adapter: waitPrep.adapter,
     target: {
       id,
-      name: agent.name,
-      type: agent.type,
-      pid: agent.pid,
-      sessionId: agent.sessionId,
+      name: agentAfterSend.name,
+      type: agentAfterSend.type,
+      pid: agentAfterSend.pid,
+      sessionId: agentAfterSend.sessionId,
       sessionFilePath,
     },
     initialMessageCount,

@@ -397,6 +397,58 @@ describe("waitForAgentResponse", () => {
     expect(result.messages.map((message) => message.content)).toEqual(["SECOND"]);
   });
 
+  it("follows an updated session file path while waiting", async () => {
+    const running = makeAgent({
+      status: AgentStatus.RUNNING,
+      sessionFilePath: "/tmp/old.db::ses_old",
+      sessionId: "ses_old",
+    });
+    const waiting = makeAgent({
+      status: AgentStatus.WAITING,
+      sessionFilePath: "/tmp/new.db::ses_new",
+      sessionId: "ses_new",
+    });
+    const manager = {
+      listAgents: vi
+        .fn<() => Promise<AgentInfo[]>>()
+        .mockResolvedValueOnce([running])
+        .mockResolvedValue([waiting]),
+    };
+    const adapter = {
+      getConversation: vi
+        .fn<(path: string) => ConversationMessage[]>()
+        .mockImplementation((path: string) => {
+          if (path.includes("ses_old")) {
+            return [makeMessage({ role: "user", content: "prompt" })];
+          }
+          return [
+            makeMessage({ role: "user", content: "prompt" }),
+            makeMessage({ role: "assistant", content: "SECOND-REPLY" }),
+          ];
+        }),
+    };
+    const emitted: ConversationMessage[] = [];
+
+    const result = await waitForAgentResponse({
+      manager,
+      adapter,
+      target: {
+        id: "repo-a",
+        name: "repo-a",
+        type: "opencode",
+        pid: 10,
+        sessionId: "ses_old",
+        sessionFilePath: "/tmp/old.db::ses_old",
+      },
+      initialMessageCount: 1,
+      options: { pollIntervalMs: 0, maxWaitMs: 1000 },
+      onAssistantMessage: (message) => emitted.push(message),
+    });
+
+    expect(emitted.map((message) => message.content)).toEqual(["SECOND-REPLY"]);
+    expect(result.sessionFilePath).toContain("ses_new");
+  });
+
   it("keeps polling briefly when waiting status appears before assistant transcript output", async () => {
     const waiting = makeAgent({ status: AgentStatus.WAITING });
     const manager = {

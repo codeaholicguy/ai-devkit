@@ -70,14 +70,15 @@ export class OpenCodeAdapter implements AgentAdapter {
     const db = this.locator.openDb();
     if (!db) return processes.map((process) => this.mapper.mapProcessOnlyAgent(process));
 
+    const sessionByPid = this.locator.assignSessionsToProcesses(db, processes);
+
     const agents: AgentInfo[] = [];
     for (const proc of processes) {
-      if (!proc.cwd) {
-        agents.push(this.mapper.mapProcessOnlyAgent(proc));
-        continue;
-      }
-
-      const session = this.locator.findSessionForDirectory(db, proc.cwd);
+      const session =
+        proc.cwd && proc.startTime
+          ? (sessionByPid.get(proc.pid) ??
+            this.locator.findSessionForProcess(db, proc.cwd, proc.startTime.getTime()))
+          : null;
       if (!session) {
         agents.push(this.mapper.mapProcessOnlyAgent(proc));
         continue;

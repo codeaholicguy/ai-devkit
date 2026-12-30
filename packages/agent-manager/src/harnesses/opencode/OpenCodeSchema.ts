@@ -155,6 +155,95 @@ export function findNewestSessionForDirectory(
   return { id: best.id, directory: best.directory, timeCreated: best.timeCreated };
 }
 
+/** Session rows that may belong to a process that started at `processStartMs`. */
+export function sessionAttributableToProcess(
+  candidate: SessionCandidate,
+  processStartMs: number,
+): boolean {
+  if (candidate.timeCreated >= processStartMs) {
+    return true;
+  }
+  return candidate.activityMs >= processStartMs;
+}
+
+export interface OpenCodeProcessSessionProbe {
+  pid: number;
+  cwd: string;
+  startTimeMs: number;
+}
+
+/**
+ * Greedy 1:1 assignment of OpenCode sessions to processes in the same directory.
+ * Avoids pinning a new process to an older session that finished before it started.
+ */
+export function assignSessionsToProcesses(
+  db: Database.Database,
+  processes: OpenCodeProcessSessionProbe[],
+): Map<number, OpenCodeSessionRow> {
+  const byCwd = new Map<string, OpenCodeProcessSessionProbe[]>();
+  for (const proc of processes) {
+    const list = byCwd.get(proc.cwd) ?? [];
+    list.push(proc);
+    byCwd.set(proc.cwd, list);
+  }
+
+  const assigned = new Map<number, OpenCodeSessionRow>();
+  for (const [cwd, procs] of byCwd) {
+    const candidates = listCandidatesForDirectory(db, cwd);
+    const pairs: Array<{
+      proc: OpenCodeProcessSessionProbe;
+      candidate: SessionCandidate;
+      deltaMs: number;
+    }> = [];
+
+    for (const proc of procs) {
+      for (const candidate of candidates) {
+        if (!sessionAttributableToProcess(candidate, proc.startTimeMs)) continue;
+        pairs.push({
+          proc,
+          candidate,
+          deltaMs: Math.abs(candidate.timeCreated - proc.startTimeMs),
+        });
+      }
+    }
+
+    pairs.sort((a, b) => a.deltaMs - b.deltaMs || a.candidate.timeCreated - b.candidate.timeCreated);
+
+    const usedPids = new Set<number>();
+    const usedSessions = new Set<string>();
+    for (const { proc, candidate } of pairs) {
+      if (usedPids.has(proc.pid) || usedSessions.has(candidate.id)) continue;
+      usedPids.add(proc.pid);
+      usedSessions.add(candidate.id);
+      assigned.set(proc.pid, {
+        id: candidate.id,
+        directory: candidate.directory,
+        timeCreated: candidate.timeCreated,
+      });
+    }
+  }
+
+  return assigned;
+}
+
+export function findSessionForProcess(
+  db: Database.Database,
+  directory: string,
+  processStartMs: number | undefined,
+  reservedSessionIds?: ReadonlySet<string>,
+): OpenCodeSessionRow | null {
+  if (processStartMs === undefined) {
+    return null;
+  }
+
+  const candidates = listCandidatesForDirectory(db, directory).filter(
+    (c) => sessionAttributableToProcess(c, processStartMs) && !reservedSessionIds?.has(c.id),
+  );
+  const best = pickBestCandidate(candidates);
+  if (!best) return null;
+  return { id: best.id, directory: best.directory, timeCreated: best.timeCreated };
+}
+
 export function findSessionById(
   db: Database.Database,
   sessionId: string,

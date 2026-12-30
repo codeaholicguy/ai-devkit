@@ -79,7 +79,13 @@ describe("OpenCodeAdapter", () => {
       ],
     });
 
-    const process: ProcessInfo = { pid: 200, command: "opencode", cwd: "/repo", tty: "ttys002" };
+    const process: ProcessInfo = {
+      pid: 200,
+      command: "opencode",
+      cwd: "/repo",
+      tty: "ttys002",
+      startTime: new Date(now - 120_000),
+    };
     const [agent] = await adapter.detectAgents({ processes: [process] });
 
     expect(agent).toMatchObject({

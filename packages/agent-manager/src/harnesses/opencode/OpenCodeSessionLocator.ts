@@ -4,10 +4,13 @@ import Database from "better-sqlite3";
 import type { ListSessionsOptions, SessionSummary } from "../../adapters/AgentAdapter.js";
 import { OpenCodeSessionParser } from "./OpenCodeSessionParser.js";
 import {
+  assignSessionsToProcesses,
   findNewestSessionForDirectory,
   findSessionById,
+  findSessionForProcess,
   listAllSessions,
 } from "./OpenCodeSchema.js";
+import type { ProcessInfo } from "../../adapters/AgentAdapter.js";
 import { homeDir } from "../shared.js";
 
 const SESSION_REF_SEP = "::";
@@ -72,6 +75,43 @@ export class OpenCodeSessionLocator {
     const row = findNewestSessionForDirectory(db, directory);
     if (!row) return null;
     return { sessionId: row.id, directory: row.directory, timeCreated: row.timeCreated };
+  }
+
+  findSessionForProcess(
+    db: Database.Database,
+    directory: string,
+    processStartMs: number | undefined,
+    reservedSessionIds?: ReadonlySet<string>,
+  ): OpenCodeSession | null {
+    const row = findSessionForProcess(db, directory, processStartMs, reservedSessionIds);
+    if (!row) return null;
+    return { sessionId: row.id, directory: row.directory, timeCreated: row.timeCreated };
+  }
+
+  assignSessionsToProcesses(
+    db: Database.Database,
+    processes: ProcessInfo[],
+  ): Map<number, OpenCodeSession> {
+    const probes = processes
+      .filter((proc): proc is ProcessInfo & { cwd: string; startTime: Date } =>
+        Boolean(proc.cwd && proc.startTime),
+      )
+      .map((proc) => ({
+        pid: proc.pid,
+        cwd: proc.cwd,
+        startTimeMs: proc.startTime.getTime(),
+      }));
+
+    const rows = assignSessionsToProcesses(db, probes);
+    const out = new Map<number, OpenCodeSession>();
+    for (const [pid, row] of rows) {
+      out.set(pid, {
+        sessionId: row.id,
+        directory: row.directory,
+        timeCreated: row.timeCreated,
+      });
+    }
+    return out;
   }
 
   listSessions(opts?: ListSessionsOptions): SessionSummary[] {

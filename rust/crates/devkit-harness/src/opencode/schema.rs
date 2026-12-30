@@ -188,6 +188,82 @@ pub fn find_newest_session_for_directory(conn: &Connection, directory: &str) -> 
     pick_best(&refs).map(|c| c.row.clone())
 }
 
+fn session_attributable_to_process(c: &SessionCandidate, process_start_ms: i64) -> bool {
+    if c.row.time_created_ms >= process_start_ms {
+        return true;
+    }
+    c.activity_ms >= process_start_ms
+}
+
+/// Greedy 1:1 pairing of processes to sessions in the same directory.
+pub fn assign_sessions_to_processes(
+    conn: &Connection,
+    processes: &[(i64, String, i64)],
+) -> std::collections::HashMap<i64, SessionRow> {
+    use std::collections::{HashMap, HashSet};
+    let mut by_cwd: HashMap<String, Vec<(i64, i64)>> = HashMap::new();
+    for (pid, cwd, start_ms) in processes {
+        by_cwd.entry(cwd.clone()).or_default().push((*pid, *start_ms));
+    }
+
+    struct Pair<'a> {
+        pid: i64,
+        candidate: &'a SessionCandidate,
+        delta_ms: i64,
+    }
+
+    let mut out = HashMap::new();
+    for (cwd, procs) in by_cwd {
+        let candidates = list_candidates_for_directory(conn, &cwd);
+        let mut pairs: Vec<Pair<'_>> = Vec::new();
+        for (pid, start_ms) in &procs {
+            for c in &candidates {
+                if !session_attributable_to_process(c, *start_ms) {
+                    continue;
+                }
+                pairs.push(Pair {
+                    pid: *pid,
+                    candidate: c,
+                    delta_ms: (c.row.time_created_ms - start_ms).abs(),
+                });
+            }
+        }
+        pairs.sort_by(|a, b| {
+            a.delta_ms
+                .cmp(&b.delta_ms)
+                .then(a.candidate.row.time_created_ms.cmp(&b.candidate.row.time_created_ms))
+        });
+
+        let mut used_pids = HashSet::new();
+        let mut used_sessions = HashSet::new();
+        for pair in pairs {
+            if used_pids.contains(&pair.pid) || used_sessions.contains(&pair.candidate.row.session_id) {
+                continue;
+            }
+            used_pids.insert(pair.pid);
+            used_sessions.insert(pair.candidate.row.session_id.clone());
+            out.insert(pair.pid, pair.candidate.row.clone());
+        }
+    }
+    out
+}
+
+pub fn find_session_for_process(
+    conn: &Connection,
+    directory: &str,
+    process_start_ms: Option<i64>,
+) -> Option<SessionRow> {
+    let Some(start_ms) = process_start_ms else {
+        return None;
+    };
+    let candidates: Vec<SessionCandidate> = list_candidates_for_directory(conn, directory)
+        .into_iter()
+        .filter(|c| session_attributable_to_process(c, start_ms))
+        .collect();
+    let refs: Vec<&SessionCandidate> = candidates.iter().collect();
+    pick_best(&refs).map(|c| c.row.clone())
+}
+
 #[allow(dead_code)] // parity with TS OpenCodeSessionLocator.findSessionsById
 pub fn find_session_by_id(conn: &Connection, session_id: &str) -> Option<SessionRow> {
     if session_uses_v2_messages(conn, session_id) && has_table(conn, "session_v2") {
@@ -356,6 +432,43 @@ mod tests {
         .unwrap();
         let row = find_newest_session_for_directory(&conn, "/repo").unwrap();
         assert_eq!(row.session_id, "ses_old");
+    }
+
+    #[test]
+    fn new_process_not_pinned_to_older_finished_session() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session_v2 (id TEXT, directory TEXT, time_created INTEGER);
+             CREATE TABLE session_message (
+               id TEXT, session_id TEXT, type TEXT, seq INTEGER,
+               time_created INTEGER, time_updated INTEGER, data TEXT);
+             INSERT INTO session_v2 VALUES ('ses_old','/repo',1000),('ses_new','/repo',21000);
+             INSERT INTO session_message VALUES ('mu','ses_old','user',1,1000,1000,'{}');
+             INSERT INTO session_message VALUES ('mi','ses_old','idle',2,5000,5000,'{\"outcome\":\"succeeded\"}');
+             INSERT INTO session_message VALUES ('nu','ses_new','user',1,21100,21100,'{}');",
+        )
+        .unwrap();
+        let assigned = assign_sessions_to_processes(&conn, &[(100, "/repo".into(), 20_000)]);
+        assert_eq!(assigned.get(&100).map(|r| r.session_id.as_str()), Some("ses_new"));
+    }
+
+    #[test]
+    fn resumed_session_matches_after_process_start_activity() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session_v2 (id TEXT, directory TEXT, time_created INTEGER);
+             CREATE TABLE session_message (
+               id TEXT, session_id TEXT, type TEXT, seq INTEGER,
+               time_created INTEGER, time_updated INTEGER, data TEXT);
+             INSERT INTO session_v2 VALUES ('ses_resume','/repo',1000);
+             INSERT INTO session_message VALUES ('ru','ses_resume','user',1,55000,55000,'{\"text\":\"go\"}');",
+        )
+        .unwrap();
+        let assigned = assign_sessions_to_processes(&conn, &[(77, "/repo".into(), 50_000)]);
+        assert_eq!(
+            assigned.get(&77).map(|r| r.session_id.as_str()),
+            Some("ses_resume")
+        );
     }
 
     #[test]
