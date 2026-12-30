@@ -52,9 +52,39 @@ export interface WaitForAgentResponseParams {
   adapter: Pick<AgentAdapter, "getConversation">;
   target: AgentSendWaitTarget;
   initialMessageCount: number;
+  /**
+   * False while the agent is still on a pid-* placeholder or had no session ref at send time.
+   * Defaults to true so harnesses with a stable session file keep the ~1s empty-wait behavior.
+   */
+  ownSessionConfirmedAtWaitStart?: boolean;
+  /** Transcript length before the prompt was sent; empty completion waits until this grows. */
+  transcriptLengthBeforeSend: number;
   options: AgentSendWaitOptions;
   onAssistantMessage: (message: ConversationMessage) => void;
   onStatus?: (message: string) => void;
+}
+
+function shouldDeferEmptyWaitingOnBorrowedSession(params: {
+  ownSessionConfirmedAtWaitStart: boolean;
+  initialMessageCount: number;
+  latestConversation: ConversationMessage[];
+  waitStartedAtMs: number;
+  nowMs: number;
+}): boolean {
+  if (params.ownSessionConfirmedAtWaitStart) {
+    return false;
+  }
+  if (params.nowMs - params.waitStartedAtMs >= AGENT_SEND_WAIT_SESSION_FILE_GRACE_MS) {
+    return false;
+  }
+  if (params.latestConversation.length === 0) {
+    return false;
+  }
+  if (params.latestConversation[params.latestConversation.length - 1]?.role !== "assistant") {
+    return false;
+  }
+  const sinceWait = params.latestConversation.slice(params.initialMessageCount);
+  return !sinceWait.some((message) => message.role === "user");
 }
 
 export interface SendReporter {
@@ -170,6 +200,8 @@ export async function waitForAgentResponse(
   const { manager, adapter, target, initialMessageCount, options, onAssistantMessage, onStatus } =
     params;
   const startedAt = Date.now();
+  const ownSessionConfirmedAtWaitStart = params.ownSessionConfirmedAtWaitStart ?? true;
+  const transcriptLengthBeforeSend = params.transcriptLengthBeforeSend;
   let lastSeenCount = initialMessageCount;
   let emptyWaitingSince: number | null = null;
   const messages: ConversationMessage[] = [];
@@ -229,11 +261,34 @@ export async function waitForAgentResponse(
         };
       }
 
-      const staleCompletedSession =
-        Date.now() - startedAt < AGENT_SEND_WAIT_SESSION_FILE_GRACE_MS &&
+      if (
+        shouldDeferEmptyWaitingOnBorrowedSession({
+          ownSessionConfirmedAtWaitStart,
+          initialMessageCount,
+          latestConversation,
+          waitStartedAtMs: startedAt,
+          nowMs: Date.now(),
+        })
+      ) {
+        emptyWaitingSince = null;
+        const elapsedMs = Date.now() - startedAt;
+        const remainingMs = options.maxWaitMs - elapsedMs;
+        await sleep(Math.min(options.pollIntervalMs, remainingMs));
+        continue;
+      }
+
+      if (
         latestConversation.length > 0 &&
-        latestConversation[latestConversation.length - 1]?.role === "assistant";
-      if (staleCompletedSession) {
+        latestConversation[latestConversation.length - 1]?.role === "user"
+      ) {
+        emptyWaitingSince = null;
+        const elapsedMs = Date.now() - startedAt;
+        const remainingMs = options.maxWaitMs - elapsedMs;
+        await sleep(Math.min(options.pollIntervalMs, remainingMs));
+        continue;
+      }
+
+      if (messages.length === 0 && latestConversation.length <= transcriptLengthBeforeSend) {
         emptyWaitingSince = null;
         const elapsedMs = Date.now() - startedAt;
         const remainingMs = options.maxWaitMs - elapsedMs;
@@ -313,6 +368,10 @@ export async function sendToAgent({
   }
 
   const waitPrep = wait ? prepareWaitMode(manager, agent) : undefined;
+  const transcriptLengthBeforeSend =
+    wait && waitPrep?.sessionFilePath
+      ? waitPrep.adapter.getConversation(waitPrep.sessionFilePath, { verbose: false }).length
+      : 0;
   const sendFailed = await sendAgentPrompt(agent, prompt, {
     registry: sendRegistry,
     runtime,
@@ -367,19 +426,9 @@ export async function sendToAgent({
       maxWaitMs: Math.min(waitTimeout.maxWaitMs, AGENT_SEND_WAIT_SESSION_FILE_GRACE_MS),
       onStatus: writeWaitStatus,
     }));
-  let initialMessageCount = waitPrep.initialMessageCount;
-  if (
-    initialMessageCount !== undefined &&
-    waitPrep.sessionFilePath &&
-    waitPrep.sessionFilePath !== sessionFilePath
-  ) {
-    initialMessageCount = undefined;
-  }
-  if (initialMessageCount === undefined) {
-    initialMessageCount = conversationBaselineForWait(
-      waitPrep.adapter.getConversation(sessionFilePath, { verbose: false }),
-    );
-  }
+  const initialMessageCount = conversationBaselineForWait(
+    waitPrep.adapter.getConversation(sessionFilePath, { verbose: false }),
+  );
 
   const waitResult = await waitForAgentResponse({
     manager,
@@ -393,6 +442,9 @@ export async function sendToAgent({
       sessionFilePath,
     },
     initialMessageCount,
+    transcriptLengthBeforeSend,
+    ownSessionConfirmedAtWaitStart:
+      Boolean(agent.sessionFilePath) && !agent.sessionId.startsWith("pid-"),
     options: {
       pollIntervalMs: AGENT_SEND_WAIT_POLL_INTERVAL_MS,
       maxWaitMs: waitTimeout.maxWaitMs,

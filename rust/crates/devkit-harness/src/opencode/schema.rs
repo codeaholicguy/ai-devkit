@@ -188,55 +188,6 @@ pub fn find_newest_session_for_directory(conn: &Connection, directory: &str) -> 
     let refs: Vec<&SessionCandidate> = candidates.iter().collect();
     pick_best(&refs).map(|c| c.row.clone())
 }
-pub fn find_session_by_id(conn: &Connection, session_id: &str) -> Option<SessionRow> {
-    if session_uses_v2_messages(conn, session_id) && has_table(conn, "session_v2") {
-        if let Ok(row) = conn.query_row(
-            "SELECT id, directory, time_created FROM session_v2 WHERE id = ?1",
-            [session_id],
-            |r| {
-                Ok(SessionRow {
-                    session_id: r.get(0)?,
-                    directory: r.get(1)?,
-                    time_created_ms: r.get(2)?,
-                })
-            },
-        ) {
-            return Some(row);
-        }
-    }
-    if has_table(conn, "session_v2") {
-        if let Ok(row) = conn.query_row(
-            "SELECT id, directory, time_created FROM session_v2 WHERE id = ?1",
-            [session_id],
-            |r| {
-                Ok(SessionRow {
-                    session_id: r.get(0)?,
-                    directory: r.get(1)?,
-                    time_created_ms: r.get(2)?,
-                })
-            },
-        ) {
-            return Some(row);
-        }
-    }
-    if has_table(conn, "session") {
-        return conn
-            .query_row(
-                "SELECT id, directory, time_created FROM session WHERE id = ?1",
-                [session_id],
-                |r| {
-                    Ok(SessionRow {
-                        session_id: r.get(0)?,
-                        directory: r.get(1)?,
-                        time_created_ms: r.get(2)?,
-                    })
-                },
-            )
-            .ok();
-    }
-    None
-}
-
 #[allow(dead_code)] // parity with TS listAllSessions
 pub fn list_all_sessions(conn: &Connection) -> Vec<SessionRow> {
     let skip_legacy = legacy_session_ids_with_v2_messages(conn);

@@ -83,6 +83,8 @@ describe("waitForAgentResponse", () => {
         sessionFilePath: "/tmp/session.jsonl",
       },
       initialMessageCount: 2,
+      transcriptLengthBeforeSend: 0,
+
       options: { pollIntervalMs: 0, maxWaitMs: 1000 },
       onAssistantMessage: (message) => emitted.push(message),
     });
@@ -113,6 +115,8 @@ describe("waitForAgentResponse", () => {
           sessionFilePath: "/tmp/session.jsonl",
         },
         initialMessageCount: 0,
+        transcriptLengthBeforeSend: 0,
+
         options: { pollIntervalMs: 0, maxWaitMs: 1000 },
         onAssistantMessage: vi.fn(),
       }),
@@ -147,6 +151,8 @@ describe("waitForAgentResponse", () => {
         sessionFilePath: "/tmp/session.jsonl",
       },
       initialMessageCount: 0,
+      transcriptLengthBeforeSend: 0,
+
       options: { pollIntervalMs: 0, maxWaitMs: 1000 },
       onAssistantMessage: (message) => emitted.push(message),
     });
@@ -186,6 +192,8 @@ describe("waitForAgentResponse", () => {
         sessionFilePath: "/tmp/session.jsonl",
       },
       initialMessageCount: 0,
+      transcriptLengthBeforeSend: 0,
+
       options: { pollIntervalMs: 0, maxWaitMs: 1000 },
       onAssistantMessage: (message) => emitted.push(message),
     });
@@ -221,6 +229,8 @@ describe("waitForAgentResponse", () => {
         sessionFilePath: "/tmp/session.jsonl",
       },
       initialMessageCount: 0,
+      transcriptLengthBeforeSend: 0,
+
       options: { pollIntervalMs: 0, maxWaitMs: 1000 },
       onAssistantMessage: (message) => emitted.push(message),
     });
@@ -254,6 +264,8 @@ describe("waitForAgentResponse", () => {
         sessionFilePath: "/tmp/session.jsonl",
       },
       initialMessageCount: 0,
+      transcriptLengthBeforeSend: 0,
+
       options: { pollIntervalMs: 1, maxWaitMs: 10 },
       onAssistantMessage: (message) => emitted.push(message),
     });
@@ -286,6 +298,8 @@ describe("waitForAgentResponse", () => {
           sessionFilePath: "/tmp/session.jsonl",
         },
         initialMessageCount: 0,
+        transcriptLengthBeforeSend: 0,
+
         options: { pollIntervalMs: 1, maxWaitMs: 5 },
         onAssistantMessage: vi.fn(),
       }),
@@ -300,7 +314,10 @@ describe("waitForAgentResponse", () => {
     const adapter = {
       getConversation: vi
         .fn<() => ConversationMessage[]>()
-        .mockReturnValue([makeMessage({ role: "user", content: "new prompt" })]),
+        .mockReturnValue([
+          makeMessage({ role: "user", content: "new prompt" }),
+          makeMessage({ role: "assistant", content: "done" }),
+        ]),
     };
     const onStatus = vi.fn<(message: string) => void>();
 
@@ -315,7 +332,9 @@ describe("waitForAgentResponse", () => {
         sessionId: "session-1",
         sessionFilePath: "/tmp/session.jsonl",
       },
-      initialMessageCount: 0,
+      initialMessageCount: 2,
+      transcriptLengthBeforeSend: 1,
+
       options: { pollIntervalMs: 0, maxWaitMs: 1000, emptyWaitingGraceMs: 0 },
       onAssistantMessage: vi.fn(),
       onStatus,
@@ -353,6 +372,8 @@ describe("waitForAgentResponse", () => {
         sessionFilePath: "/tmp/opencode.db::ses_new",
       },
       initialMessageCount: conversationBaselineForWait(conversation),
+      transcriptLengthBeforeSend: 0,
+
       options: { pollIntervalMs: 0, maxWaitMs: 1000 },
       onAssistantMessage: (message) => emitted.push(message),
     });
@@ -389,6 +410,8 @@ describe("waitForAgentResponse", () => {
         sessionFilePath: "/tmp/opencode.db::ses_resumed",
       },
       initialMessageCount: conversationBaselineForWait(conversation),
+      transcriptLengthBeforeSend: 0,
+
       options: { pollIntervalMs: 0, maxWaitMs: 1000 },
       onAssistantMessage: (message) => emitted.push(message),
     });
@@ -441,6 +464,8 @@ describe("waitForAgentResponse", () => {
         sessionFilePath: "/tmp/old.db::ses_old",
       },
       initialMessageCount: 1,
+      transcriptLengthBeforeSend: 0,
+
       options: { pollIntervalMs: 0, maxWaitMs: 1000 },
       onAssistantMessage: (message) => emitted.push(message),
     });
@@ -496,12 +521,94 @@ describe("waitForAgentResponse", () => {
         sessionFilePath: "/tmp/db::ses_old",
       },
       initialMessageCount: 2,
+      ownSessionConfirmedAtWaitStart: true,
+      transcriptLengthBeforeSend: 0,
+
       options: { pollIntervalMs: 0, maxWaitMs: 5000 },
       onAssistantMessage: () => {},
     });
 
     expect(result.sessionFilePath).toContain("ses_new");
     expect(result.messages.at(-1)?.content).toBe("PONG");
+  });
+
+  it("defers empty waiting only before the agent's own session is confirmed", async () => {
+    const waiting = makeAgent({
+      status: AgentStatus.WAITING,
+      sessionId: "pid-10",
+      sessionFilePath: "/tmp/db::ses_borrowed",
+    });
+    const manager = {
+      listAgents: vi.fn<() => Promise<AgentInfo[]>>().mockResolvedValue([waiting]),
+    };
+    const adapter = {
+      getConversation: vi
+        .fn<() => ConversationMessage[]>()
+        .mockReturnValue([
+          makeMessage({ role: "user", content: "old" }),
+          makeMessage({ role: "assistant", content: "done" }),
+        ]),
+    };
+    const promise = waitForAgentResponse({
+      manager,
+      adapter,
+      target: {
+        id: "repo-a",
+        name: "repo-a",
+        type: "opencode",
+        pid: 10,
+        sessionId: "pid-10",
+        sessionFilePath: "/tmp/db::ses_borrowed",
+      },
+      initialMessageCount: 2,
+      ownSessionConfirmedAtWaitStart: false,
+      transcriptLengthBeforeSend: 0,
+
+      options: { pollIntervalMs: 50, maxWaitMs: 500 },
+      onAssistantMessage: () => {},
+    });
+    await expect(promise).rejects.toThrow(/Timed out waiting/);
+  });
+
+  it("returns quickly on a confirmed session when the prompt is not in the slice yet", async () => {
+    const waiting = makeAgent({ status: AgentStatus.WAITING });
+    const manager = {
+      listAgents: vi.fn<() => Promise<AgentInfo[]>>().mockResolvedValue([waiting]),
+    };
+    const adapter = {
+      getConversation: vi
+        .fn<() => ConversationMessage[]>()
+        .mockReturnValue([
+          makeMessage({ role: "user", content: "prior" }),
+          makeMessage({ role: "assistant", content: "prior reply" }),
+        ]),
+    };
+    const onStatus = vi.fn<(message: string) => void>();
+    const started = Date.now();
+    const result = await waitForAgentResponse({
+      manager,
+      adapter,
+      target: {
+        id: "repo-a",
+        name: "repo-a",
+        type: "claude",
+        pid: 10,
+        sessionId: "session-1",
+        sessionFilePath: "/tmp/session.jsonl",
+      },
+      initialMessageCount: 2,
+      ownSessionConfirmedAtWaitStart: true,
+      transcriptLengthBeforeSend: 0,
+
+      options: { pollIntervalMs: 0, maxWaitMs: 5000, emptyWaitingGraceMs: 1000 },
+      onAssistantMessage: () => {},
+      onStatus,
+    });
+    expect(result.messages).toEqual([]);
+    expect(onStatus).toHaveBeenCalledWith(
+      expect.stringContaining("returned to waiting without assistant output"),
+    );
+    expect(Date.now() - started).toBeLessThan(2500);
   });
 
   it("keeps polling briefly when waiting status appears before assistant transcript output", async () => {
@@ -533,6 +640,8 @@ describe("waitForAgentResponse", () => {
         sessionFilePath: "/tmp/session.jsonl",
       },
       initialMessageCount: 0,
+      transcriptLengthBeforeSend: 0,
+
       options: { pollIntervalMs: 0, maxWaitMs: 1000 },
       onAssistantMessage,
       onStatus,
@@ -578,6 +687,8 @@ describe("waitForAgentResponse", () => {
           sessionFilePath: "/tmp/session.jsonl",
         },
         initialMessageCount: 0,
+        transcriptLengthBeforeSend: 0,
+
         options: { pollIntervalMs: 25, maxWaitMs: 1000 },
         onAssistantMessage: vi.fn(),
       });
@@ -618,6 +729,8 @@ describe("waitForAgentResponse", () => {
           sessionFilePath: "/tmp/session.jsonl",
         },
         initialMessageCount: 0,
+        transcriptLengthBeforeSend: 0,
+
         options: { pollIntervalMs: 0, maxWaitMs: 0 },
         onAssistantMessage: vi.fn(),
       }),
@@ -650,6 +763,8 @@ describe("waitForAgentResponse", () => {
           sessionFilePath: "/tmp/session.jsonl",
         },
         initialMessageCount: 0,
+        transcriptLengthBeforeSend: 0,
+
         options: { pollIntervalMs: 25, maxWaitMs: 10 },
         onAssistantMessage: vi.fn(),
       });
@@ -697,6 +812,8 @@ describe("waitForAgentResponse", () => {
           sessionFilePath: "/tmp/session.jsonl",
         },
         initialMessageCount: 0,
+        transcriptLengthBeforeSend: 0,
+
         options: { pollIntervalMs: 0, maxWaitMs: 0, timeoutLabel: "1500ms" },
         onAssistantMessage: vi.fn(),
       }),

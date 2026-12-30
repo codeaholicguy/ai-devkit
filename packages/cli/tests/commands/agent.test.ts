@@ -2501,7 +2501,9 @@ Waiting on user input`,
     mockManager.getAdapter.mockReturnValue(mockAgentAdapter);
     mockAgentAdapter.getConversation
       .mockReturnValueOnce(historical)
-      .mockReturnValueOnce(withNewResponse);
+      .mockReturnValueOnce(historical)
+      .mockReturnValueOnce(historical)
+      .mockReturnValue(withNewResponse);
     mockRegistry.lookup.mockReturnValue({
       name: "repo-a",
       runtime: "herdr",
@@ -3013,7 +3015,9 @@ Waiting on user input`,
     mockManager.getAdapter.mockReturnValue(mockAgentAdapter);
     mockAgentAdapter.getConversation
       .mockReturnValueOnce(historical)
-      .mockReturnValueOnce(withNewResponse);
+      .mockReturnValueOnce(historical)
+      .mockReturnValueOnce(historical)
+      .mockReturnValue(withNewResponse);
     mockFocusManager.findTerminal.mockResolvedValue(location);
     mockTtyWriterSend.mockResolvedValue(undefined);
 
@@ -3181,7 +3185,11 @@ Waiting on user input`,
     mockManager.listAgents.mockResolvedValue([agent]);
     mockManager.resolveAgent.mockReturnValue(agent);
     mockManager.getAdapter.mockReturnValue(mockAgentAdapter);
-    mockAgentAdapter.getConversation.mockReturnValueOnce([]).mockReturnValueOnce(messages);
+    mockAgentAdapter.getConversation
+      .mockReturnValueOnce([])
+      .mockReturnValueOnce([])
+      .mockReturnValueOnce([])
+      .mockReturnValue(messages);
     mockFocusManager.findTerminal.mockResolvedValue(location);
     mockTtyWriterSend.mockResolvedValue(undefined);
 
