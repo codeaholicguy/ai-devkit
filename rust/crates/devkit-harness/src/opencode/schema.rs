@@ -248,22 +248,6 @@ pub fn assign_sessions_to_processes(
     out
 }
 
-pub fn find_session_for_process(
-    conn: &Connection,
-    directory: &str,
-    process_start_ms: Option<i64>,
-) -> Option<SessionRow> {
-    let Some(start_ms) = process_start_ms else {
-        return None;
-    };
-    let candidates: Vec<SessionCandidate> = list_candidates_for_directory(conn, directory)
-        .into_iter()
-        .filter(|c| session_attributable_to_process(c, start_ms))
-        .collect();
-    let refs: Vec<&SessionCandidate> = candidates.iter().collect();
-    pick_best(&refs).map(|c| c.row.clone())
-}
-
 #[allow(dead_code)] // parity with TS OpenCodeSessionLocator.findSessionsById
 pub fn find_session_by_id(conn: &Connection, session_id: &str) -> Option<SessionRow> {
     if session_uses_v2_messages(conn, session_id) && has_table(conn, "session_v2") {
@@ -450,6 +434,50 @@ mod tests {
         .unwrap();
         let assigned = assign_sessions_to_processes(&conn, &[(100, "/repo".into(), 20_000)]);
         assert_eq!(assigned.get(&100).map(|r| r.session_id.as_str()), Some("ses_new"));
+    }
+
+    #[test]
+    fn b_unassigned_while_a_holds_only_active_session() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session_v2 (id TEXT, directory TEXT, time_created INTEGER);
+             CREATE TABLE session_message (
+               id TEXT, session_id TEXT, type TEXT, seq INTEGER,
+               time_created INTEGER, time_updated INTEGER, data TEXT);
+             INSERT INTO session_v2 VALUES ('ses_a','/repo',10000);
+             INSERT INTO session_message VALUES ('u1','ses_a','user',1,10500,10500,'{}');
+             INSERT INTO session_message VALUES ('i1','ses_a','idle',2,25000,25000,'{\"outcome\":\"succeeded\"}');",
+        )
+        .unwrap();
+        let assigned = assign_sessions_to_processes(
+            &conn,
+            &[(1, "/repo".into(), 11_000), (2, "/repo".into(), 20_000)],
+        );
+        assert_eq!(assigned.get(&1).map(|r| r.session_id.as_str()), Some("ses_a"));
+        assert!(!assigned.contains_key(&2));
+    }
+
+    #[test]
+    fn resumed_session_stays_with_a_when_b_has_no_session() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session_v2 (id TEXT, directory TEXT, time_created INTEGER);
+             CREATE TABLE session_message (
+               id TEXT, session_id TEXT, type TEXT, seq INTEGER,
+               time_created INTEGER, time_updated INTEGER, data TEXT);
+             INSERT INTO session_v2 VALUES ('ses_resume','/repo',1000);
+             INSERT INTO session_message VALUES ('ru','ses_resume','user',1,12000,12000,'{\"text\":\"go\"}');",
+        )
+        .unwrap();
+        let assigned = assign_sessions_to_processes(
+            &conn,
+            &[(10, "/repo".into(), 11_000), (20, "/repo".into(), 30_000)],
+        );
+        assert_eq!(
+            assigned.get(&10).map(|r| r.session_id.as_str()),
+            Some("ses_resume")
+        );
+        assert!(!assigned.contains_key(&20));
     }
 
     #[test]

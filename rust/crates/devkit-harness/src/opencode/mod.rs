@@ -133,15 +133,10 @@ impl HarnessAdapter for OpenCodeAdapter {
 
         let mut agents = Vec::new();
         for proc in processes {
-            let session = proc.cwd.as_deref().and_then(|cwd| {
-                assigned
-                    .get(&proc.pid)
-                    .map(|row| locator::Session {
-                        session_id: row.session_id.clone(),
-                        directory: row.directory.clone(),
-                        time_created_ms: row.time_created_ms,
-                    })
-                    .or_else(|| locator::find_session_for_process(&db, cwd, proc.start_time_ms))
+            let session = assigned.get(&proc.pid).map(|row| locator::Session {
+                session_id: row.session_id.clone(),
+                directory: row.directory.clone(),
+                time_created_ms: row.time_created_ms,
             });
             match session {
                 Some(session) => {

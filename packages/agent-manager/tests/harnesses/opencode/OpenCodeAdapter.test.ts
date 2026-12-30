@@ -128,6 +128,59 @@ describe("OpenCodeAdapter", () => {
     expect(adapter.getConversation("/not-an-opencode-ref")).toEqual([]);
   });
 
+  it("keeps a second process process-only while the first holds the only session", async () => {
+    const t = 50_000;
+    writeDatabase(dbPath, {
+      sessions: [{ id: "sess-a", directory: "/repo", timeCreated: t }],
+      messages: [
+        {
+          id: "msg-user",
+          sessionId: "sess-a",
+          role: "user",
+          timeCreated: t + 500,
+          timeUpdated: t + 500,
+        },
+        {
+          id: "msg-idle",
+          sessionId: "sess-a",
+          role: "assistant",
+          timeCreated: t + 15_000,
+          timeUpdated: t + 20_000,
+          completed: t + 20_000,
+        },
+      ],
+      parts: [
+        {
+          messageId: "msg-user",
+          sessionId: "sess-a",
+          type: "text",
+          text: "ALPHA",
+          timeCreated: t + 500,
+        },
+      ],
+    });
+
+    const processA: ProcessInfo = {
+      pid: 101,
+      command: "opencode",
+      cwd: "/repo",
+      startTime: new Date(t + 1_000),
+    };
+    const processB: ProcessInfo = {
+      pid: 202,
+      command: "opencode",
+      cwd: "/repo",
+      startTime: new Date(t + 10_000),
+    };
+
+    const agents = await adapter.detectAgents({ processes: [processA, processB] });
+    const byPid = new Map(agents.map((agent) => [agent.pid, agent]));
+
+    expect(byPid.get(101)?.sessionId).toBe("sess-a");
+    expect(byPid.get(202)?.sessionId).toBe("pid-202");
+    expect(byPid.get(202)?.sessionFilePath).toBeUndefined();
+  });
+
   it("finds an exact session ID with a targeted database query", async () => {
     const now = Date.now();
     writeDatabase(dbPath, {

@@ -226,24 +226,6 @@ export function assignSessionsToProcesses(
   return assigned;
 }
 
-export function findSessionForProcess(
-  db: Database.Database,
-  directory: string,
-  processStartMs: number | undefined,
-  reservedSessionIds?: ReadonlySet<string>,
-): OpenCodeSessionRow | null {
-  if (processStartMs === undefined) {
-    return null;
-  }
-
-  const candidates = listCandidatesForDirectory(db, directory).filter(
-    (c) => sessionAttributableToProcess(c, processStartMs) && !reservedSessionIds?.has(c.id),
-  );
-  const best = pickBestCandidate(candidates);
-  if (!best) return null;
-  return { id: best.id, directory: best.directory, timeCreated: best.timeCreated };
-}
-
 export function findSessionById(
   db: Database.Database,
   sessionId: string,

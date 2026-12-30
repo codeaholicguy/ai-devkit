@@ -51,14 +51,3 @@ pub fn find_session_for_directory(db: &Connection, directory: &str) -> Option<Se
     })
 }
 
-pub fn find_session_for_process(
-    db: &Connection,
-    directory: &str,
-    process_start_ms: Option<i64>,
-) -> Option<Session> {
-    super::schema::find_session_for_process(db, directory, process_start_ms).map(|row| Session {
-        session_id: row.session_id,
-        directory: row.directory,
-        time_created_ms: row.time_created_ms,
-    })
-}

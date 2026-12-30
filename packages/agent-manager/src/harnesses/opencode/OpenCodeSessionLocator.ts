@@ -7,7 +7,6 @@ import {
   assignSessionsToProcesses,
   findNewestSessionForDirectory,
   findSessionById,
-  findSessionForProcess,
   listAllSessions,
 } from "./OpenCodeSchema.js";
 import type { ProcessInfo } from "../../adapters/AgentAdapter.js";
@@ -73,17 +72,6 @@ export class OpenCodeSessionLocator {
 
   findSessionForDirectory(db: Database.Database, directory: string): OpenCodeSession | null {
     const row = findNewestSessionForDirectory(db, directory);
-    if (!row) return null;
-    return { sessionId: row.id, directory: row.directory, timeCreated: row.timeCreated };
-  }
-
-  findSessionForProcess(
-    db: Database.Database,
-    directory: string,
-    processStartMs: number | undefined,
-    reservedSessionIds?: ReadonlySet<string>,
-  ): OpenCodeSession | null {
-    const row = findSessionForProcess(db, directory, processStartMs, reservedSessionIds);
     if (!row) return null;
     return { sessionId: row.id, directory: row.directory, timeCreated: row.timeCreated };
   }

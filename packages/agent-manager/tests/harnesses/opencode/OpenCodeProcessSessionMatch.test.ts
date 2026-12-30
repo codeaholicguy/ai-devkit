@@ -77,6 +77,39 @@ describe("OpenCode process session assignment", () => {
     expect(assigned.get(2)?.id).toBe("ses_b");
   });
 
+  it("leaves B unassigned when A's session stays active after B started", () => {
+    db.prepare("INSERT INTO session_v2 VALUES (?, ?, ?)").run("ses_a", "/repo", 10_000);
+    db.prepare(
+      "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    ).run("u1", "ses_a", "user", 1, 10_500, 10_500, "{}");
+    db.prepare(
+      "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    ).run("i1", "ses_a", "idle", 2, 25_000, 25_000, '{"outcome":"succeeded"}');
+
+    const assigned = assignSessionsToProcesses(db, [
+      { pid: 1, cwd: "/repo", startTimeMs: 11_000 },
+      { pid: 2, cwd: "/repo", startTimeMs: 20_000 },
+    ]);
+
+    expect(assigned.get(1)?.id).toBe("ses_a");
+    expect(assigned.get(2)).toBeUndefined();
+  });
+
+  it("keeps a resumed session for A when B has no session yet", () => {
+    db.prepare("INSERT INTO session_v2 VALUES (?, ?, ?)").run("ses_resume", "/repo", 1_000);
+    db.prepare(
+      "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    ).run("ru", "ses_resume", "user", 1, 12_000, 12_000, '{"text":"continued"}');
+
+    const assigned = assignSessionsToProcesses(db, [
+      { pid: 10, cwd: "/repo", startTimeMs: 11_000 },
+      { pid: 20, cwd: "/repo", startTimeMs: 30_000 },
+    ]);
+
+    expect(assigned.get(10)?.id).toBe("ses_resume");
+    expect(assigned.get(20)).toBeUndefined();
+  });
+
   it("keeps a resumed session when new activity happens after the process started", () => {
     const sessionCreated = 1_000;
     const processStart = 50_000;

@@ -29,12 +29,6 @@ export interface AgentSendWaitTarget {
   sessionFilePath: string;
 }
 
-function traceAgentSendWait(message: string): void {
-  if (process.env.AI_DEVKIT_AGENT_SEND_TRACE === "1") {
-    process.stderr.write(`[agent-send-wait] ${message}\n`);
-  }
-}
-
 export interface AgentSendWaitOptions {
   pollIntervalMs: number;
   maxWaitMs: number;
@@ -182,10 +176,6 @@ export async function waitForAgentResponse(
   let sessionFilePath = target.sessionFilePath;
   let sessionId = target.sessionId;
 
-  traceAgentSendWait(
-    `wait start agent=${target.name} pid=${target.pid} sessionId=${sessionId} path=${sessionFilePath} baseline=${initialMessageCount}`,
-  );
-
   while (Date.now() - startedAt < options.maxWaitMs) {
     let transcriptReadSucceeded = false;
     try {
@@ -209,9 +199,6 @@ export async function waitForAgentResponse(
     }
 
     if (agent.sessionFilePath && agent.sessionFilePath !== sessionFilePath) {
-      traceAgentSendWait(
-        `poll session switch agent=${target.name} pid=${target.pid} ${sessionFilePath} -> ${agent.sessionFilePath}`,
-      );
       sessionFilePath = agent.sessionFilePath;
       sessionId = agent.sessionId;
       lastSeenCount = conversationBaselineForWait(
@@ -220,10 +207,6 @@ export async function waitForAgentResponse(
       emptyWaitingSince = null;
     }
 
-    traceAgentSendWait(
-      `poll agent=${target.name} pid=${target.pid} status=${agent.status} sessionId=${agent.sessionId} path=${agent.sessionFilePath ?? sessionFilePath} seen=${lastSeenCount} msgs=${messages.length} elapsedMs=${Date.now() - startedAt}`,
-    );
-
     const hasAssistantOutput = messages.length > 0;
     const canCompleteOnStatus =
       agent.status === AgentStatus.WAITING ||
@@ -231,9 +214,6 @@ export async function waitForAgentResponse(
 
     if (canCompleteOnStatus && transcriptReadSucceeded) {
       if (messages.length > 0) {
-        traceAgentSendWait(
-          `wait end agent=${target.name} pid=${target.pid} sessionId=${sessionId} path=${sessionFilePath} status=${agent.status} msgs=${messages.length}`,
-        );
         return {
           agentName: target.name,
           agentType: target.type,
@@ -255,9 +235,6 @@ export async function waitForAgentResponse(
       }
 
       onStatus?.(`Agent "${target.name}" returned to waiting without assistant output.`);
-      traceAgentSendWait(
-        `wait end empty agent=${target.name} pid=${target.pid} sessionId=${sessionId} path=${sessionFilePath} status=${agent.status}`,
-      );
       return {
         agentName: target.name,
         agentType: target.type,
@@ -388,10 +365,6 @@ export async function sendToAgent({
       waitPrep.adapter.getConversation(sessionFilePath, { verbose: false }),
     );
   }
-
-  traceAgentSendWait(
-    `prepare agent=${agentAfterSend.name} pid=${agentAfterSend.pid} sessionId=${agentAfterSend.sessionId} path=${sessionFilePath} baseline=${initialMessageCount}`,
-  );
 
   const waitResult = await waitForAgentResponse({
     manager,
