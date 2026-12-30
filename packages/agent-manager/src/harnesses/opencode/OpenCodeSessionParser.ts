@@ -1,6 +1,7 @@
 import type { ConversationMessage, ConversationOptions } from "../../adapters/AgentAdapter.js";
 import { sliceTail } from "../../utils/jsonlTail.js";
 import type Database from "better-sqlite3";
+import { sessionUsesV2Messages } from "./OpenCodeSchema.js";
 
 export interface OpenCodeSessionStats {
   lastRole: string | null;
@@ -16,6 +17,7 @@ interface OpenCodePartData {
   text?: string;
   reasoning?: string;
   tool?: string;
+  name?: string;
 }
 
 const EMPTY_STATS: OpenCodeSessionStats = {
@@ -28,6 +30,24 @@ const EMPTY_STATS: OpenCodeSessionStats = {
 
 export class OpenCodeSessionParser {
   getConversation(
+    db: Database.Database,
+    sessionId: string,
+    options?: ConversationOptions,
+  ): ConversationMessage[] {
+    if (sessionUsesV2Messages(db, sessionId)) {
+      return this.getConversationV2(db, sessionId, options);
+    }
+    return this.getConversationLegacy(db, sessionId, options);
+  }
+
+  getSessionStats(db: Database.Database, sessionId: string): OpenCodeSessionStats {
+    if (sessionUsesV2Messages(db, sessionId)) {
+      return this.getSessionStatsV2(db, sessionId);
+    }
+    return this.getSessionStatsLegacy(db, sessionId);
+  }
+
+  private getConversationLegacy(
     db: Database.Database,
     sessionId: string,
     options?: ConversationOptions,
@@ -53,16 +73,50 @@ export class OpenCodeSessionParser {
         const partData = this.parsePartData(row.partData);
         if (!partData) continue;
 
-        const role = row.role === "user" ? "user" : "assistant";
+        this.appendPartMessage(
+          messages,
+          row.role === "user" ? "user" : "assistant",
+          partData,
+          verbose,
+        );
+      }
 
-        if (partData.type === "text" && partData.text) {
-          messages.push({ role, content: partData.text });
-        } else if (partData.type === "reasoning" && verbose) {
-          const text = partData.reasoning || partData.text || "";
-          if (text) messages.push({ role: "assistant", content: `[thinking] ${text}` });
-        } else if (partData.type === "tool" && verbose) {
-          const toolName = partData.tool || "tool";
-          messages.push({ role: "assistant", content: `[tool: ${toolName}]` });
+      return sliceTail(messages, options?.tail);
+    } catch {
+      return [];
+    }
+  }
+
+  private getConversationV2(
+    db: Database.Database,
+    sessionId: string,
+    options?: ConversationOptions,
+  ): ConversationMessage[] {
+    const verbose = options?.verbose ?? false;
+
+    try {
+      const rows = db
+        .prepare<[string], { messageId: string; type: string; data: string }>(`
+                SELECT id AS messageId, type, data
+                FROM session_message
+                WHERE session_id = ?
+                ORDER BY seq ASC
+            `)
+        .all(sessionId);
+
+      const messages: ConversationMessage[] = [];
+
+      for (const row of rows) {
+        const payload = this.parsePartData(row.data) ?? {};
+        if (row.type === "user" && payload.text) {
+          messages.push({ role: "user", content: payload.text });
+          continue;
+        }
+        if (row.type !== "assistant") continue;
+
+        const items = this.loadAssistantItems(db, sessionId, row.messageId, payload);
+        for (const item of items) {
+          this.appendPartMessage(messages, "assistant", item, verbose);
         }
       }
 
@@ -72,10 +126,59 @@ export class OpenCodeSessionParser {
     }
   }
 
-  getSessionStats(db: Database.Database, sessionId: string): OpenCodeSessionStats {
+  private loadAssistantItems(
+    db: Database.Database,
+    sessionId: string,
+    messageId: string,
+    payload: OpenCodePartData & { content?: unknown },
+  ): OpenCodePartData[] {
+    const content = payload.content;
+    if (Array.isArray(content) && content.length > 0) {
+      return content
+        .map((item) =>
+          typeof item === "object" && item != null ? (item as OpenCodePartData) : null,
+        )
+        .filter((item): item is OpenCodePartData => item != null);
+    }
+
     try {
-      // Order by time_created — time_updated can lag when OpenCode appends
-      // metadata (e.g. summary diffs) to user messages after a turn finishes.
+      const parts = db
+        .prepare<[string, string], { type: string; data: string }>(`
+                SELECT type, data
+                FROM session_part
+                WHERE session_id = ? AND message_id = ?
+                ORDER BY ordinal ASC
+            `)
+        .all(sessionId, messageId);
+
+      return parts.map((part) => {
+        const data = this.parsePartData(part.data) ?? {};
+        return { ...data, type: part.type || data.type };
+      });
+    } catch {
+      return [];
+    }
+  }
+
+  private appendPartMessage(
+    messages: ConversationMessage[],
+    role: "user" | "assistant",
+    partData: OpenCodePartData,
+    verbose: boolean,
+  ): void {
+    if (partData.type === "text" && partData.text) {
+      messages.push({ role, content: partData.text });
+    } else if (partData.type === "reasoning" && verbose) {
+      const text = partData.reasoning || partData.text || "";
+      if (text) messages.push({ role: "assistant", content: `[thinking] ${text}` });
+    } else if (partData.type === "tool" && verbose) {
+      const toolName = partData.tool || partData.name || "tool";
+      messages.push({ role: "assistant", content: `[tool: ${toolName}]` });
+    }
+  }
+
+  private getSessionStatsLegacy(db: Database.Database, sessionId: string): OpenCodeSessionStats {
+    try {
       const last = db
         .prepare<[string], { role: string; timeUpdated: number }>(`
                 SELECT json_extract(data, '$.role') AS role,
@@ -134,6 +237,101 @@ export class OpenCodeSessionParser {
     } catch {
       return EMPTY_STATS;
     }
+  }
+
+  private getSessionStatsV2(db: Database.Database, sessionId: string): OpenCodeSessionStats {
+    try {
+      const last = db
+        .prepare<[string], { type: string; timeUpdated: number; data: string }>(`
+                SELECT type, time_updated AS timeUpdated, data
+                FROM session_message
+                WHERE session_id = ?
+                ORDER BY seq DESC
+                LIMIT 1
+            `)
+        .get(sessionId);
+
+      const heartbeat = db
+        .prepare<[string], { maxUpdated: number }>(`
+                SELECT MAX(time_updated) AS maxUpdated FROM session_message WHERE session_id = ?
+            `)
+        .get(sessionId);
+
+      const lastAssistant = db
+        .prepare<[string], { data: string }>(`
+                SELECT data
+                FROM session_message
+                WHERE session_id = ? AND type = 'assistant'
+                ORDER BY seq DESC
+                LIMIT 1
+            `)
+        .get(sessionId);
+
+      const first = db
+        .prepare<[string], { text: string }>(`
+                SELECT json_extract(data, '$.text') AS text
+                FROM session_message
+                WHERE session_id = ? AND type = 'user'
+                ORDER BY seq ASC
+                LIMIT 1
+            `)
+        .get(sessionId);
+
+      const status = this.v2StatusFromLast(
+        last?.type,
+        last ? JSON.parse(last.data) : null,
+        lastAssistant ? JSON.parse(lastAssistant.data) : null,
+      );
+
+      return {
+        lastRole: status.lastRole,
+        lastTimeUpdated: heartbeat?.maxUpdated ?? last?.timeUpdated ?? 0,
+        lastAssistantCompleted: status.lastAssistantCompleted,
+        lastAssistantErrored: status.lastAssistantErrored,
+        summary: first?.text?.trim() ?? "",
+      };
+    } catch {
+      return EMPTY_STATS;
+    }
+  }
+
+  private v2StatusFromLast(
+    type: string | undefined,
+    lastData: unknown,
+    lastAssistantData: unknown,
+  ): Pick<OpenCodeSessionStats, "lastRole" | "lastAssistantCompleted" | "lastAssistantErrored"> {
+    const data = (lastData ?? {}) as Record<string, unknown>;
+    const assistant = (lastAssistantData ?? {}) as Record<string, unknown>;
+    const assistantTime = assistant.time as Record<string, unknown> | undefined;
+
+    if (type === "idle") {
+      const outcome = data.outcome;
+      return {
+        lastRole: "assistant",
+        lastAssistantCompleted: outcome != null,
+        lastAssistantErrored: outcome === "failed",
+      };
+    }
+    if (type === "assistant") {
+      const time = data.time as Record<string, unknown> | undefined;
+      return {
+        lastRole: "assistant",
+        lastAssistantCompleted: time?.completed != null,
+        lastAssistantErrored: data.error != null,
+      };
+    }
+    if (type === "user") {
+      return {
+        lastRole: "user",
+        lastAssistantCompleted: assistantTime?.completed != null,
+        lastAssistantErrored: assistant.error != null,
+      };
+    }
+    return {
+      lastRole: type ?? null,
+      lastAssistantCompleted: assistantTime?.completed != null,
+      lastAssistantErrored: assistant.error != null,
+    };
   }
 
   private parsePartData(partData: string): OpenCodePartData | null {

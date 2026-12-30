@@ -3,6 +3,11 @@ import * as path from "path";
 import Database from "better-sqlite3";
 import type { ListSessionsOptions, SessionSummary } from "../../adapters/AgentAdapter.js";
 import { OpenCodeSessionParser } from "./OpenCodeSessionParser.js";
+import {
+  findNewestSessionForDirectory,
+  findSessionById,
+  listAllSessions,
+} from "./OpenCodeSchema.js";
 import { homeDir } from "../shared.js";
 
 const SESSION_REF_SEP = "::";
@@ -64,22 +69,9 @@ export class OpenCodeSessionLocator {
   }
 
   findSessionForDirectory(db: Database.Database, directory: string): OpenCodeSession | null {
-    try {
-      const row = db
-        .prepare<[string], { id: string; directory: string; time_created: number }>(`
-                SELECT id, directory, time_created
-                FROM session
-                WHERE directory = ?
-                ORDER BY time_created DESC
-                LIMIT 1
-            `)
-        .get(directory);
-
-      if (!row) return null;
-      return { sessionId: row.id, directory: row.directory, timeCreated: row.time_created };
-    } catch {
-      return null;
-    }
+    const row = findNewestSessionForDirectory(db, directory);
+    if (!row) return null;
+    return { sessionId: row.id, directory: row.directory, timeCreated: row.timeCreated };
   }
 
   listSessions(opts?: ListSessionsOptions): SessionSummary[] {
@@ -87,20 +79,19 @@ export class OpenCodeSessionLocator {
     if (!db) return [];
 
     try {
-      const rows = db
-        .prepare<[], OpenCodeSessionRow>(`
-                SELECT id, directory, time_created AS timeCreated
-                FROM session
-                ORDER BY time_created DESC
-            `)
-        .all();
-
+      const rows = listAllSessions(db);
       const summaries: SessionSummary[] = [];
 
       for (const row of rows) {
         if (opts?.cwd !== undefined && row.directory !== opts.cwd) continue;
 
-        summaries.push(this.toSessionSummary(db, row));
+        summaries.push(
+          this.toSessionSummary(db, {
+            id: row.id,
+            directory: row.directory,
+            timeCreated: row.timeCreated,
+          }),
+        );
       }
 
       return summaries;
@@ -115,14 +106,16 @@ export class OpenCodeSessionLocator {
     if (!db) return [];
 
     try {
-      const row = db
-        .prepare<[string], OpenCodeSessionRow>(`
-                SELECT id, directory, time_created AS timeCreated
-                FROM session
-                WHERE id = ?
-            `)
-        .get(sessionId);
-      return row ? [this.toSessionSummary(db, row)] : [];
+      const row = findSessionById(db, sessionId);
+      return row
+        ? [
+            this.toSessionSummary(db, {
+              id: row.id,
+              directory: row.directory,
+              timeCreated: row.timeCreated,
+            }),
+          ]
+        : [];
     } catch {
       this.close();
       return [];

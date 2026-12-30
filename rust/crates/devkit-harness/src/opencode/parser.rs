@@ -1,8 +1,11 @@
 //! OpenCodeSessionParser port — `getSessionStats` queries over
-//! message/part rows (detectAgents path only).
+//! legacy message/part rows or OpenCode 2.x `session_message`.
 
 use rusqlite::types::Value;
 use rusqlite::Connection;
+use serde_json::Value as Json;
+
+use super::schema;
 
 /// `OpenCodeSessionStats` — last role, heartbeat, completion flag, first
 /// user text (the summary). TS also reads `lastAssistantErrored`, but it
@@ -28,10 +31,14 @@ enum FirstText {
 /// text part. The TS body is a single try/catch: any query error — or a
 /// non-string first text (`.trim` throws) — yields EMPTY_STATS.
 pub fn get_session_stats(db: &Connection, session_id: &str) -> SessionStats {
-    stats_inner(db, session_id).unwrap_or_default()
+    if schema::session_uses_v2_messages(db, session_id) {
+        stats_v2_inner(db, session_id).unwrap_or_default()
+    } else {
+        stats_legacy_inner(db, session_id).unwrap_or_default()
+    }
 }
 
-fn stats_inner(db: &Connection, session_id: &str) -> Option<SessionStats> {
+fn stats_legacy_inner(db: &Connection, session_id: &str) -> Option<SessionStats> {
     let last = db
         .query_row(
             "SELECT json_extract(data, '$.role') AS role, time_updated
@@ -64,8 +71,6 @@ fn stats_inner(db: &Connection, session_id: &str) -> Option<SessionStats> {
              ORDER BY time_created DESC LIMIT 1",
             [session_id],
             |r| {
-                // `x != null` — json_extract returns SQL NULL for a missing
-                // path; any other value (incl. 0/false/"") counts present.
                 let present = |i: usize| {
                     !matches!(r.get_ref(i), Ok(rusqlite::types::ValueRef::Null) | Err(_))
                 };
@@ -110,4 +115,194 @@ fn stats_inner(db: &Connection, session_id: &str) -> Option<SessionStats> {
             _ => String::new(),
         },
     })
+}
+
+fn stats_v2_inner(db: &Connection, session_id: &str) -> Option<SessionStats> {
+    let (last_type, last_updated, last_data): (Option<String>, i64, Option<String>) = db
+        .query_row(
+            "SELECT type, time_updated, data
+             FROM session_message WHERE session_id = ?1
+             ORDER BY seq DESC LIMIT 1",
+            [session_id],
+            |r| Ok((r.get(0)?, r.get::<_, i64>(1).unwrap_or(0), r.get(2)?)),
+        )
+        .ok()?;
+
+    let heartbeat: Option<i64> = db
+        .query_row(
+            "SELECT MAX(time_updated) FROM session_message WHERE session_id = ?1",
+            [session_id],
+            |r| r.get::<_, Option<i64>>(0),
+        )
+        .ok()?;
+
+    let last_assistant_data: Option<String> = db
+        .query_row(
+            "SELECT data FROM session_message
+             WHERE session_id = ?1 AND type = 'assistant'
+             ORDER BY seq DESC LIMIT 1",
+            [session_id],
+            |r| r.get(0),
+        )
+        .ok();
+
+    let first_text = db
+        .query_row(
+            "SELECT json_extract(data, '$.text')
+             FROM session_message
+             WHERE session_id = ?1 AND type = 'user'
+             ORDER BY seq ASC LIMIT 1",
+            [session_id],
+            |r| {
+                Ok(match r.get::<_, Value>(0)? {
+                    Value::Text(t) => FirstText::Text(t.trim().to_string()),
+                    Value::Null => FirstText::Absent,
+                    _ => FirstText::NonString,
+                })
+            },
+        )
+        .ok()
+        .unwrap_or(FirstText::Absent);
+    if matches!(first_text, FirstText::NonString) {
+        return None;
+    }
+
+    let last_json: Json = last_data
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or(Json::Null);
+    let assistant_json: Json = last_assistant_data
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or(Json::Null);
+
+    let (last_role, last_assistant_completed) =
+        v2_status_from_last(last_type.as_deref(), &last_json, &assistant_json);
+
+    Some(SessionStats {
+        last_role,
+        last_time_updated_ms: heartbeat.unwrap_or(last_updated),
+        last_assistant_completed,
+        summary: match first_text {
+            FirstText::Text(t) => t,
+            _ => String::new(),
+        },
+    })
+}
+
+fn v2_status_from_last(
+    msg_type: Option<&str>,
+    last: &Json,
+    assistant: &Json,
+) -> (Option<String>, bool) {
+    let assistant_time_completed = last
+        .pointer("/time/completed")
+        .is_some_and(|v| !v.is_null())
+        || assistant
+            .pointer("/time/completed")
+            .is_some_and(|v| !v.is_null());
+
+    match msg_type {
+        Some("idle") => (Some("assistant".into()), last.get("outcome").is_some()),
+        Some("assistant") => (
+            Some("assistant".into()),
+            last.pointer("/time/completed")
+                .is_some_and(|v| !v.is_null()),
+        ),
+        Some("user") => (Some("user".into()), assistant_time_completed),
+        other => (other.map(str::to_string), assistant_time_completed),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    fn legacy_db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE message (id TEXT, session_id TEXT, data TEXT, time_created INTEGER, time_updated INTEGER);
+             CREATE TABLE part (message_id TEXT, session_id TEXT, data TEXT, time_created INTEGER);",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn v2_db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT NOT NULL, time_created INTEGER NOT NULL);
+             CREATE TABLE session_message (
+               id TEXT PRIMARY KEY, session_id TEXT NOT NULL, type TEXT NOT NULL, seq INTEGER NOT NULL,
+               time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL);
+             CREATE TABLE session_part (
+               message_id TEXT NOT NULL, session_id TEXT NOT NULL, ordinal INTEGER NOT NULL,
+               type TEXT NOT NULL, data TEXT NOT NULL);",
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn legacy_stats_unchanged() {
+        let db = legacy_db();
+        db.execute_batch(
+            "INSERT INTO message VALUES ('u','s','{\"role\":\"user\"}',1,1);
+             INSERT INTO message VALUES ('a','s','{\"role\":\"assistant\",\"time\":{\"completed\":2}}',2,2);
+             INSERT INTO part VALUES ('u','s','{\"type\":\"text\",\"text\":\"hello\"}',1);",
+        )
+        .unwrap();
+        let stats = get_session_stats(&db, "s");
+        assert_eq!(stats.last_role.as_deref(), Some("assistant"));
+        assert!(stats.last_assistant_completed);
+        assert_eq!(stats.summary, "hello");
+    }
+
+    #[test]
+    fn v2_stats_use_session_message_and_idle_turn_end() {
+        let db = v2_db();
+        db.execute_batch(
+            "INSERT INTO session_v2 VALUES ('ses_x','/repo',1);
+             INSERT INTO session_message VALUES ('m1','ses_x','user',1,1,1,'{\"text\":\"PONG?\"}');
+             INSERT INTO session_message VALUES ('m2','ses_x','assistant',2,2,3,'{\"time\":{\"created\":2,\"completed\":3},\"content\":[{\"type\":\"text\",\"text\":\"PONG\"}]}');
+             INSERT INTO session_message VALUES ('m3','ses_x','idle',3,4,4,'{\"time\":{\"created\":4},\"outcome\":\"succeeded\"}');",
+        )
+        .unwrap();
+        let stats = get_session_stats(&db, "ses_x");
+        assert_eq!(stats.last_role.as_deref(), Some("assistant"));
+        assert!(stats.last_assistant_completed);
+        assert_eq!(stats.summary, "PONG?");
+    }
+
+    #[test]
+    fn mixed_db_prefers_v2_session_row() {
+        let db = v2_db();
+        db.execute_batch(
+            "CREATE TABLE session (id TEXT, directory TEXT, time_created INTEGER);
+             INSERT INTO session VALUES ('legacy','/repo',1000);
+             INSERT INTO session_v2 VALUES ('ses_new','/repo',2000);",
+        )
+        .unwrap();
+        let row = schema::find_newest_session_for_directory(&db, "/repo").unwrap();
+        assert_eq!(row.session_id, "ses_new");
+    }
+
+    #[test]
+    fn legacy_only_session_still_readable() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session (id TEXT, directory TEXT, time_created INTEGER);
+             CREATE TABLE message (id TEXT, session_id TEXT, data TEXT, time_created INTEGER, time_updated INTEGER);
+             CREATE TABLE part (message_id TEXT, session_id TEXT, data TEXT, time_created INTEGER);
+             INSERT INTO session VALUES ('old','/only-legacy',1);
+             INSERT INTO message VALUES ('m','old','{\"role\":\"user\"}',1,1);
+             INSERT INTO part VALUES ('m','old','{\"type\":\"text\",\"text\":\"legacy\"}',1);",
+        )
+        .unwrap();
+        let row = schema::find_newest_session_for_directory(&conn, "/only-legacy").unwrap();
+        assert_eq!(row.session_id, "old");
+        let stats = get_session_stats(&conn, "old");
+        assert_eq!(stats.summary, "legacy");
+    }
 }

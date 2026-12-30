@@ -2,12 +2,14 @@
 //!
 //! `opencode` process detection + session attribution via
 //! `~/.local/share/opencode/opencode.db` (or `$XDG_DATA_HOME`): each proc's
-//! cwd maps to the newest `session` row for that directory; stats (last
-//! role / heartbeat / completion / first user text) come from message+part
-//! queries. Missing db, cwd, or session row → process-only fallback.
+//! cwd maps to the newest `session_v2` or legacy `session` row for that
+//! directory; stats (last role / heartbeat / completion / first user text)
+//! come from `session_message` or legacy message+part queries. Missing db,
+//! cwd, or session row → process-only fallback.
 
 mod locator;
 mod parser;
+mod schema;
 
 use crate::shared;
 use crate::{HarnessAdapter, SweepContext};
