@@ -567,7 +567,6 @@ function prepareWaitMode(
 ): {
   adapter: AgentAdapter;
   sessionFilePath?: string;
-  initialMessageCount?: number;
 } {
   const adapter = manager.getAdapter(agent.type);
   if (!adapter) {
@@ -581,7 +580,6 @@ function prepareWaitMode(
   return {
     adapter,
     sessionFilePath: agent.sessionFilePath,
-    initialMessageCount: adapter.getConversation(agent.sessionFilePath, { verbose: false }).length,
   };
 }
 

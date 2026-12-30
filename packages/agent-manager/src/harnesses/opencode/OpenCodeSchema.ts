@@ -151,9 +151,7 @@ function bestSessionCandidateForDirectory(
             `SELECT id, directory, time_created FROM session_v2 WHERE directory = ?
              ORDER BY time_created DESC LIMIT 1`,
           )
-          .get(directory) as
-          | { id: string; directory: string; time_created: number }
-          | undefined;
+          .get(directory) as { id: string; directory: string; time_created: number } | undefined;
         if (!row) return null;
         return {
           id: row.id,

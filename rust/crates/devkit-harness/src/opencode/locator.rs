@@ -50,4 +50,3 @@ pub fn find_session_for_directory(db: &Connection, directory: &str) -> Option<Se
         time_created_ms: row.time_created_ms,
     })
 }
-
