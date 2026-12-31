@@ -44,17 +44,9 @@ pub fn open_db(db_path: &Path) -> Option<Connection> {
 
 /// `findSessionForDirectory` — newest session row for the directory.
 pub fn find_session_for_directory(db: &Connection, directory: &str) -> Option<Session> {
-    db.query_row(
-        "SELECT id, directory, time_created FROM session
-         WHERE directory = ?1 ORDER BY time_created DESC LIMIT 1",
-        [directory],
-        |r| {
-            Ok(Session {
-                session_id: r.get::<_, String>(0)?,
-                directory: r.get::<_, String>(1)?,
-                time_created_ms: r.get::<_, i64>(2)?,
-            })
-        },
-    )
-    .ok()
+    super::schema::find_newest_session_for_directory(db, directory).map(|row| Session {
+        session_id: row.session_id,
+        directory: row.directory,
+        time_created_ms: row.time_created_ms,
+    })
 }

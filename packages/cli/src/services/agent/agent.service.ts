@@ -34,6 +34,8 @@ export interface AgentSendWaitOptions {
   maxWaitMs: number;
   timeoutLabel?: string;
   emptyWaitingGraceMs?: number;
+  /** Override for tests; defaults to {@link AGENT_SEND_WAIT_SESSION_FILE_GRACE_MS}. */
+  sessionAttributionGraceMs?: number;
 }
 
 export interface AgentSendWaitResult {
@@ -52,9 +54,76 @@ export interface WaitForAgentResponseParams {
   adapter: Pick<AgentAdapter, "getConversation">;
   target: AgentSendWaitTarget;
   initialMessageCount: number;
+  /**
+   * False while the agent is still on a pid-* placeholder or had no session ref at send time.
+   * Defaults to true so harnesses with a stable session file keep the ~1s empty-wait behavior.
+   */
+  ownSessionConfirmedAtWaitStart?: boolean;
+  /** Transcript length before the prompt was sent; empty completion waits until this grows. */
+  transcriptLengthBeforeSend: number;
+  /** Session file used when {@link transcriptLengthBeforeSend} was captured. */
+  transcriptSessionFilePath: string;
   options: AgentSendWaitOptions;
   onAssistantMessage: (message: ConversationMessage) => void;
   onStatus?: (message: string) => void;
+}
+
+/** True when `transcriptLengthBeforeSend` applies to reads from `sessionFilePathAtRead`. */
+export function transcriptLengthAppliesToSession(
+  transcriptSessionFilePath: string,
+  sessionFilePathAtRead: string,
+): boolean {
+  return (
+    transcriptSessionFilePath !== "" &&
+    sessionFilePathAtRead !== "" &&
+    transcriptSessionFilePath === sessionFilePathAtRead
+  );
+}
+
+/** True when the transcript grew after the send call (new turn row landed). */
+export function waitPromptVisibleInTranscript(
+  transcriptLength: number,
+  transcriptLengthBeforeSend: number,
+  transcriptSessionFilePath: string,
+  sessionFilePathAtRead: string,
+): boolean {
+  if (!transcriptLengthAppliesToSession(transcriptSessionFilePath, sessionFilePathAtRead)) {
+    return transcriptLength > 0;
+  }
+  return transcriptLength > transcriptLengthBeforeSend;
+}
+
+export function initialMessageCountForWait(
+  conversation: ConversationMessage[],
+  transcriptLengthBeforeSend: number,
+  transcriptSessionFilePath: string,
+  sessionPathAtWait: string,
+): number {
+  const baseline = conversationBaselineForWait(conversation);
+  if (!transcriptLengthAppliesToSession(transcriptSessionFilePath, sessionPathAtWait)) {
+    return baseline;
+  }
+  return Math.max(baseline, transcriptLengthBeforeSend);
+}
+
+export function ownSessionConfirmedAtWaitStart(
+  agent: Pick<AgentInfo, "type" | "status" | "sessionId" | "sessionFilePath">,
+  sessionPathAtWait: string,
+): boolean {
+  const pathBefore = agent.sessionFilePath ?? "";
+  if (!pathBefore || agent.sessionId.startsWith("pid-")) {
+    return false;
+  }
+  if (pathBefore !== sessionPathAtWait) {
+    return false;
+  }
+  if (
+    agent.type === "opencode" &&
+    ![AgentStatus.WAITING, AgentStatus.IDLE].includes(agent.status)
+  ) {
+    return false;
+  }
+  return true;
 }
 
 export interface SendReporter {
@@ -136,11 +205,21 @@ function findSameAgent(target: AgentSendWaitTarget, agents: AgentInfo[]): AgentI
   );
 }
 
+/** Index after the last user message so --wait does not replay earlier turns. */
+export function conversationBaselineForWait(conversation: ConversationMessage[]): number {
+  for (let index = conversation.length - 1; index >= 0; index -= 1) {
+    if (conversation[index].role === "user") {
+      return index + 1;
+    }
+  }
+  return 0;
+}
+
 function readNewAssistantMessages(
   adapter: Pick<AgentAdapter, "getConversation">,
   sessionFilePath: string,
   lastSeenCount: number,
-): { messages: ConversationMessage[]; nextSeenCount: number } {
+): { messages: ConversationMessage[]; nextSeenCount: number; conversation: ConversationMessage[] } {
   const conversation = adapter.getConversation(sessionFilePath, { verbose: false });
   const newMessages = conversation.slice(lastSeenCount);
   const assistantMessages = newMessages.filter(
@@ -150,6 +229,7 @@ function readNewAssistantMessages(
   return {
     messages: assistantMessages,
     nextSeenCount: conversation.length,
+    conversation,
   };
 }
 
@@ -159,16 +239,24 @@ export async function waitForAgentResponse(
   const { manager, adapter, target, initialMessageCount, options, onAssistantMessage, onStatus } =
     params;
   const startedAt = Date.now();
+  const ownSessionConfirmedAtWaitStart = params.ownSessionConfirmedAtWaitStart ?? true;
+  const transcriptLengthBeforeSend = params.transcriptLengthBeforeSend;
   let lastSeenCount = initialMessageCount;
   let emptyWaitingSince: number | null = null;
   const messages: ConversationMessage[] = [];
   const emptyWaitingGraceMs = options.emptyWaitingGraceMs ?? AGENT_SEND_WAIT_EMPTY_WAITING_GRACE_MS;
+  const sessionAttributionGraceMs =
+    options.sessionAttributionGraceMs ?? AGENT_SEND_WAIT_SESSION_FILE_GRACE_MS;
+  let sessionFilePath = target.sessionFilePath;
+  let sessionId = target.sessionId;
 
   while (Date.now() - startedAt < options.maxWaitMs) {
     let transcriptReadSucceeded = false;
+    let latestConversation: ConversationMessage[] = [];
     try {
-      const read = readNewAssistantMessages(adapter, target.sessionFilePath, lastSeenCount);
+      const read = readNewAssistantMessages(adapter, sessionFilePath, lastSeenCount);
       lastSeenCount = read.nextSeenCount;
+      latestConversation = read.conversation;
       transcriptReadSucceeded = true;
 
       for (const message of read.messages) {
@@ -186,6 +274,15 @@ export async function waitForAgentResponse(
       throw new Error(`Agent "${target.name}" is no longer running.`);
     }
 
+    if (agent.sessionFilePath && agent.sessionFilePath !== sessionFilePath) {
+      sessionFilePath = agent.sessionFilePath;
+      sessionId = agent.sessionId;
+      const switched = adapter.getConversation(sessionFilePath, { verbose: false });
+      lastSeenCount = conversationBaselineForWait(switched);
+      emptyWaitingSince = null;
+      latestConversation = switched;
+    }
+
     const hasAssistantOutput = messages.length > 0;
     const canCompleteOnStatus =
       agent.status === AgentStatus.WAITING ||
@@ -197,12 +294,30 @@ export async function waitForAgentResponse(
           agentName: target.name,
           agentType: target.type,
           pid: target.pid,
-          sessionId: target.sessionId,
-          sessionFilePath: target.sessionFilePath,
+          sessionId,
+          sessionFilePath,
           messages,
           finalStatus: agent.status,
           elapsedMs: Date.now() - startedAt,
         };
+      }
+
+      const promptVisible = waitPromptVisibleInTranscript(
+        latestConversation.length,
+        transcriptLengthBeforeSend,
+        params.transcriptSessionFilePath,
+        sessionFilePath,
+      );
+      if (
+        !promptVisible &&
+        !ownSessionConfirmedAtWaitStart &&
+        Date.now() - startedAt < sessionAttributionGraceMs
+      ) {
+        emptyWaitingSince = null;
+        const elapsedMs = Date.now() - startedAt;
+        const remainingMs = options.maxWaitMs - elapsedMs;
+        await sleep(Math.min(options.pollIntervalMs, remainingMs));
+        continue;
       }
 
       emptyWaitingSince ??= Date.now();
@@ -218,8 +333,8 @@ export async function waitForAgentResponse(
         agentName: target.name,
         agentType: target.type,
         pid: target.pid,
-        sessionId: target.sessionId,
-        sessionFilePath: target.sessionFilePath,
+        sessionId,
+        sessionFilePath,
         messages,
         finalStatus: agent.status,
         elapsedMs: Date.now() - startedAt,
@@ -277,6 +392,11 @@ export async function sendToAgent({
   }
 
   const waitPrep = wait ? prepareWaitMode(manager, agent) : undefined;
+  const transcriptSessionFilePath = agent.sessionFilePath ?? waitPrep?.sessionFilePath ?? "";
+  const transcriptLengthBeforeSend =
+    wait && transcriptSessionFilePath
+      ? waitPrep!.adapter.getConversation(transcriptSessionFilePath, { verbose: false }).length
+      : 0;
   const sendFailed = await sendAgentPrompt(agent, prompt, {
     registry: sendRegistry,
     runtime,
@@ -305,33 +425,57 @@ export async function sendToAgent({
     throw new Error("Wait mode was not prepared.");
   }
 
+  const agentsAfterSend = await manager.listAgents();
+  const agentAfterSend =
+    findSameAgent(
+      {
+        id,
+        name: agent.name,
+        type: agent.type,
+        pid: agent.pid,
+        sessionId: agent.sessionId,
+        sessionFilePath: agent.sessionFilePath ?? "",
+      },
+      agentsAfterSend,
+    ) ?? agent;
+
   // A freshly started agent may not have written its session file yet — it
   // only materializes once the harness writes its first entry. Poll for it
   // (bounded by --timeout or a short default grace) so the send we just made
   // is what triggers the file to appear.
   const sessionFilePath =
+    agentAfterSend.sessionFilePath ??
     waitPrep.sessionFilePath ??
-    (await waitForSessionFile(manager, agent, {
+    (await waitForSessionFile(manager, agentAfterSend, {
       pollIntervalMs: AGENT_SEND_WAIT_SESSION_FILE_POLL_INTERVAL_MS,
       maxWaitMs: Math.min(waitTimeout.maxWaitMs, AGENT_SEND_WAIT_SESSION_FILE_GRACE_MS),
       onStatus: writeWaitStatus,
     }));
-  const initialMessageCount =
-    waitPrep.initialMessageCount ??
-    waitPrep.adapter.getConversation(sessionFilePath, { verbose: false }).length;
+  const conversationAtWait = waitPrep.adapter.getConversation(sessionFilePath, {
+    verbose: false,
+  });
+  const initialMessageCount = initialMessageCountForWait(
+    conversationAtWait,
+    transcriptLengthBeforeSend,
+    transcriptSessionFilePath,
+    sessionFilePath,
+  );
 
   const waitResult = await waitForAgentResponse({
     manager,
     adapter: waitPrep.adapter,
     target: {
       id,
-      name: agent.name,
-      type: agent.type,
-      pid: agent.pid,
-      sessionId: agent.sessionId,
+      name: agentAfterSend.name,
+      type: agentAfterSend.type,
+      pid: agentAfterSend.pid,
+      sessionId: agentAfterSend.sessionId,
       sessionFilePath,
     },
     initialMessageCount,
+    transcriptLengthBeforeSend,
+    transcriptSessionFilePath,
+    ownSessionConfirmedAtWaitStart: ownSessionConfirmedAtWaitStart(agent, sessionFilePath),
     options: {
       pollIntervalMs: AGENT_SEND_WAIT_POLL_INTERVAL_MS,
       maxWaitMs: waitTimeout.maxWaitMs,
@@ -423,7 +567,6 @@ function prepareWaitMode(
 ): {
   adapter: AgentAdapter;
   sessionFilePath?: string;
-  initialMessageCount?: number;
 } {
   const adapter = manager.getAdapter(agent.type);
   if (!adapter) {
@@ -437,7 +580,6 @@ function prepareWaitMode(
   return {
     adapter,
     sessionFilePath: agent.sessionFilePath,
-    initialMessageCount: adapter.getConversation(agent.sessionFilePath, { verbose: false }).length,
   };
 }
 
@@ -613,5 +755,5 @@ function targetKey(agent: AgentInfo): string {
 const AGENT_SEND_WAIT_POLL_INTERVAL_MS = 2000;
 const AGENT_SEND_WAIT_MAX_WAIT_MS = 10 * 60 * 1000;
 const AGENT_SEND_WAIT_EMPTY_WAITING_GRACE_MS = 1000;
-const AGENT_SEND_WAIT_SESSION_FILE_GRACE_MS = 30_000;
+export const AGENT_SEND_WAIT_SESSION_FILE_GRACE_MS = 30_000;
 const AGENT_SEND_WAIT_SESSION_FILE_POLL_INTERVAL_MS = 500;

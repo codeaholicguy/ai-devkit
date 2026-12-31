@@ -31,6 +31,38 @@ describe("OpenCodeAgentMapper", () => {
     });
   });
 
+  it("keeps running after a new user message following an errored assistant", () => {
+    const now = Date.now();
+    const agent = mapper.mapSessionToAgent(
+      { sessionId: "sess-err", directory: "/repo", timeCreated: now - 60_000 },
+      {
+        lastRole: "user",
+        lastTimeUpdated: now - 1_000,
+        lastAssistantCompleted: false,
+        lastAssistantErrored: false,
+        summary: "follow-up",
+      },
+      { pid: 127, command: "opencode", cwd: "/repo" },
+    );
+    expect(agent.status).toBe(AgentStatus.RUNNING);
+  });
+
+  it("marks waiting when the last row is a failed assistant turn", () => {
+    const now = Date.now();
+    const agent = mapper.mapSessionToAgent(
+      { sessionId: "sess-fail", directory: "/repo", timeCreated: now - 60_000 },
+      {
+        lastRole: "assistant",
+        lastTimeUpdated: now - 1_000,
+        lastAssistantCompleted: false,
+        lastAssistantErrored: true,
+        summary: "",
+      },
+      { pid: 128, command: "opencode", cwd: "/repo" },
+    );
+    expect(agent.status).toBe(AgentStatus.WAITING);
+  });
+
   it("keeps incomplete assistant sessions running even when they are quiet briefly", () => {
     const now = Date.now();
 
