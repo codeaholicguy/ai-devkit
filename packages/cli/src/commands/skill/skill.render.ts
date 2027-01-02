@@ -121,6 +121,32 @@ export function renderUpdateSummary(summary: UpdateSummary): void {
           }
         : undefined,
   });
+
+  const copiedSkills = summary.copiedSkills;
+  if (!copiedSkills || copiedSkills.length === 0) {
+    return;
+  }
+
+  const allPreserved = copiedSkills.every((skill) => skill.status === "preserved");
+  if (allPreserved) {
+    ui.warning(
+      `Skipped ${formatCount(copiedSkills.length, "copied project skill")} (${copiedSkills.map((skill) => skill.skillName).join(", ")}). Re-run with --force to overwrite local copies.`,
+    );
+    return;
+  }
+
+  ui.text("\nCopied Skills:");
+  for (const skill of copiedSkills) {
+    if (skill.status === "updated") {
+      for (const target of skill.targets ?? []) {
+        renderResultLine("success", target, "updated");
+      }
+    } else if (skill.status === "skipped" || skill.status === "preserved") {
+      renderResultLine("warning", skill.skillName, skill.message ?? "skipped");
+    } else {
+      renderResultLine("error", skill.skillName, skill.message ?? "failed");
+    }
+  }
 }
 
 export function renderProjectSkills(skills: InstalledSkill[]): void {

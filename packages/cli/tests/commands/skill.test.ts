@@ -21,6 +21,7 @@ const mockListInstallableSkills = vi.fn();
 const mockListSkills = vi.fn();
 const mockRemoveSkill = vi.fn();
 const mockRemoveRegistry = vi.fn();
+const mockUpdateSkills = vi.fn();
 const mockFindSkills = vi.fn();
 
 vi.mock("../../src/lib/Config.js", () => ({
@@ -54,7 +55,7 @@ vi.mock("../../src/services/skill/skill.service.js", () => ({
       listSkills: (...args: unknown[]) => mockListSkills(...args),
       removeSkill: (...args: unknown[]) => mockRemoveSkill(...args),
       removeRegistry: (...args: unknown[]) => mockRemoveRegistry(...args),
-      updateSkills: vi.fn(),
+      updateSkills: (...args: unknown[]) => mockUpdateSkills(...args),
       findSkills: (...args: unknown[]) => mockFindSkills(...args),
       rebuildIndex: vi.fn(),
     };
@@ -159,6 +160,13 @@ describe("skill command", () => {
       }),
     );
     mockRemoveRegistry.mockResolvedValue("project");
+    mockUpdateSkills.mockResolvedValue({
+      total: 1,
+      successful: 1,
+      skipped: 0,
+      failed: 0,
+      results: [{ registryId: "anthropics/skills", status: "success", message: "Updated" }],
+    });
     mockGetBuiltinSkillNames.mockResolvedValue(["remote-one", "remote-two"]);
     mockIsInteractiveTerminal.mockReturnValue(true);
     mockConfigRead.mockResolvedValue({ environments: ["claude"] });
@@ -846,5 +854,90 @@ describe("skill command", () => {
     );
     expect(textCalls()[1]).toBe("✔ /workspace/.claude/skills/frontend-design — removed");
     expect(textCalls()[2]).toBe("✔ /workspace/.codex/skills/frontend-design — removed");
+  });
+
+  describe("skill update", () => {
+    it("forwards registryId and force=undefined by default", async () => {
+      const program = new Command();
+      registerSkillCommand(program);
+
+      await program.parseAsync(["node", "test", "skill", "update", "anthropics/skills"]);
+
+      expect(mockUpdateSkills).toHaveBeenCalledWith("anthropics/skills", { force: undefined });
+      expect(ui.summary).toHaveBeenCalledOnce();
+      expect(ui.warning).not.toHaveBeenCalled();
+    });
+
+    it.each(["-f", "--force"])("forwards %s to updateSkills", async (flag) => {
+      mockUpdateSkills.mockResolvedValue({
+        total: 1,
+        successful: 1,
+        skipped: 0,
+        failed: 0,
+        results: [{ registryId: "anthropics/skills", status: "success", message: "Updated" }],
+        copiedSkills: [
+          {
+            skillName: "frontend-design",
+            registryId: "anthropics/skills",
+            status: "updated",
+            targets: [".agents/skills/frontend-design"],
+          },
+          {
+            skillName: "broken-skill",
+            registryId: "anthropics/skills",
+            status: "error",
+            message: "Skill not found",
+          },
+          {
+            skillName: "other-skill",
+            registryId: "other/skills",
+            status: "skipped",
+            message: "registry update failed",
+          },
+        ],
+      });
+      const program = new Command();
+      registerSkillCommand(program);
+
+      await program.parseAsync(["node", "test", "skill", "update", flag]);
+
+      expect(mockUpdateSkills).toHaveBeenCalledWith(undefined, { force: true });
+      expect(textCalls()).toEqual([
+        "\nCopied Skills:",
+        "✔ .agents/skills/frontend-design — updated",
+        "✖ broken-skill — Skill not found",
+        "⚠ other-skill — registry update failed",
+      ]);
+    });
+
+    it("warns when copied project skills were skipped without --force", async () => {
+      mockUpdateSkills.mockResolvedValue({
+        total: 1,
+        successful: 1,
+        skipped: 0,
+        failed: 0,
+        results: [{ registryId: "anthropics/skills", status: "success", message: "Updated" }],
+        copiedSkills: [
+          {
+            skillName: "catch-up",
+            registryId: "anthropics/skills",
+            status: "preserved",
+          },
+          {
+            skillName: "codebase-management",
+            registryId: "anthropics/skills",
+            status: "preserved",
+          },
+        ],
+      });
+      const program = new Command();
+      registerSkillCommand(program);
+
+      await program.parseAsync(["node", "test", "skill", "update"]);
+
+      expect(ui.warning).toHaveBeenCalledWith(
+        "Skipped 2 copied project skills (catch-up, codebase-management). Re-run with --force to overwrite local copies.",
+      );
+    });
   });
 });

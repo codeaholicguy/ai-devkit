@@ -22,6 +22,7 @@ import { BUILTIN_SKILL_REGISTRY } from "../skill-builtins.js";
 import { LOCAL_REGISTRY_MAX_ENTRIES } from "./registry-skill-discovery.js";
 import type {
   AddSkillRegistryCommandOptions,
+  CopiedSkillUpdateResult,
   RemoveSkillRegistryCommandOptions,
 } from "../skill.types.js";
 import type { SkillRegistryAddStatus } from "./skill-registry-source.js";
@@ -47,6 +48,7 @@ export interface UpdateSummary {
   skipped: number;
   failed: number;
   results: UpdateResult[];
+  copiedSkills?: CopiedSkillUpdateResult[];
 }
 
 export interface AddRegistryResult {
@@ -349,6 +351,9 @@ export class SkillRegistryService {
 
     for (const registry of registries) {
       const result = await this.updateRegistry(registry.path, registry.id);
+      if (result.status !== "error") {
+        this.preparedRepositories.set(registry.id, Promise.resolve(registry.path));
+      }
       results.push(result);
     }
 

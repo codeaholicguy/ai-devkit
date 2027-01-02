@@ -1,5 +1,5 @@
 import { execSync } from 'child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { baseEnv, run, createTempProject, cleanupTempProject, writeConfigFile } from './helpers';
@@ -574,6 +574,79 @@ describe('skill command', () => {
       expect(removed.exitCode).toBe(0);
       expect(existsSync(join(registryDir, 'skills', 'local-test', 'SKILL.md'))).toBe(true);
       expect(JSON.parse(readFileSync(join(projectDir, '.ai-devkit.json'), 'utf8')).registries).toEqual({});
+    } finally {
+      cleanupTempProject(projectDir);
+    }
+  });
+
+  it('preserves copied skills on skill update and overwrites them with --force', () => {
+    const projectDir = createTempProject();
+    const homeDir = join(projectDir, 'home');
+    const remoteRepo = join(projectDir, 'remote.git');
+    const seedRepo = join(projectDir, 'seed');
+    const cachedRepo = join(homeDir, '.ai-devkit', 'skills', 'testorg', 'skills');
+
+    try {
+      mkdirSync(remoteRepo, { recursive: true });
+      git(remoteRepo, 'init --bare');
+      execSync(`git clone "${remoteRepo}" "${seedRepo}"`, { env: baseEnv(), stdio: 'ignore' });
+      git(seedRepo, 'config user.email "test@test.com"');
+      git(seedRepo, 'config user.name "Test"');
+
+      mkdirSync(join(seedRepo, 'skills', 'demo-skill'), { recursive: true });
+      mkdirSync(join(seedRepo, 'skills', 'linked-skill'), { recursive: true });
+      writeFileSync(join(seedRepo, 'skills', 'demo-skill', 'SKILL.md'), '---\nname: demo-skill\n---\n# v1\n');
+      writeFileSync(join(seedRepo, 'skills', 'demo-skill', 'stale.txt'), 'old\n');
+      writeFileSync(join(seedRepo, 'skills', 'linked-skill', 'SKILL.md'), '---\nname: linked-skill\n---\n# v1\n');
+      git(seedRepo, 'add -A');
+      git(seedRepo, 'commit -m v1');
+      git(seedRepo, 'push origin HEAD:main');
+      git(remoteRepo, 'symbolic-ref HEAD refs/heads/main');
+
+      mkdirSync(join(homeDir, '.ai-devkit', 'skills', 'testorg'), { recursive: true });
+      execSync(`git clone "${remoteRepo}" "${cachedRepo}"`, { env: baseEnv(), stdio: 'ignore' });
+
+      writeConfigFile(projectDir, {
+        version: '1.0.0',
+        environments: ['claude'],
+        phases: [],
+        registries: { 'testorg/skills': 'git@example.com:testorg/skills.git' },
+        createdAt: new Date().toISOString(),
+      });
+
+      expect(
+        run('skill add testorg/skills demo-skill --mode copy', { cwd: projectDir, env: { HOME: homeDir } }).exitCode,
+      ).toBe(0);
+      expect(
+        run('skill add testorg/skills linked-skill', { cwd: projectDir, env: { HOME: homeDir } }).exitCode,
+      ).toBe(0);
+
+      writeFileSync(join(seedRepo, 'skills', 'demo-skill', 'SKILL.md'), '---\nname: demo-skill\n---\n# v2\n');
+      rmSync(join(seedRepo, 'skills', 'demo-skill', 'stale.txt'));
+      writeFileSync(join(seedRepo, 'skills', 'demo-skill', 'fresh.txt'), 'new\n');
+      writeFileSync(join(seedRepo, 'skills', 'linked-skill', 'SKILL.md'), '---\nname: linked-skill\n---\n# v2\n');
+      git(seedRepo, 'add -A');
+      git(seedRepo, 'commit -m v2');
+      git(seedRepo, 'push origin HEAD:main');
+
+      const copiedDir = join(projectDir, '.claude', 'skills', 'demo-skill');
+      const linkedSkillMd = join(projectDir, '.claude', 'skills', 'linked-skill', 'SKILL.md');
+
+      const withoutForce = run('skill update', { cwd: projectDir, env: { HOME: homeDir } });
+      expect(withoutForce.exitCode).toBe(0);
+      expect(withoutForce.stdout).toContain('Skipped 1 copied project skill (demo-skill)');
+      expect(withoutForce.stdout).toContain('--force');
+      expect(readFileSync(linkedSkillMd, 'utf8')).toContain('# v2');
+      expect(readFileSync(join(copiedDir, 'SKILL.md'), 'utf8')).toContain('# v1');
+      expect(existsSync(join(copiedDir, 'stale.txt'))).toBe(true);
+
+      const withForce = run('skill update --force', { cwd: projectDir, env: { HOME: homeDir } });
+      expect(withForce.exitCode).toBe(0);
+      expect(withForce.stdout).toContain('.claude/skills/demo-skill — updated');
+      expect(lstatSync(copiedDir).isSymbolicLink()).toBe(false);
+      expect(readFileSync(join(copiedDir, 'SKILL.md'), 'utf8')).toContain('# v2');
+      expect(existsSync(join(copiedDir, 'fresh.txt'))).toBe(true);
+      expect(existsSync(join(copiedDir, 'stale.txt'))).toBe(false);
     } finally {
       cleanupTempProject(projectDir);
     }
