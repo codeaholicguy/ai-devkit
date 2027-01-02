@@ -17,9 +17,11 @@ import {
   resolveContainedSkill,
 } from "../registry/registry-skill-discovery.js";
 import { ConfigNotFoundError, NotFoundError, ValidationError } from "../../../util/errors.js";
+import { getErrorMessage } from "../../../util/text.js";
 import type { EnvironmentCode, SkillInstallMode } from "../../../types.js";
 import type {
   AddSkillOptions,
+  CopiedSkillUpdateResult,
   GlobalInstalledSkill,
   InstalledSkill,
   RegistrySkillChoice,
@@ -393,6 +395,89 @@ export class SkillInstallerService {
       removedTargets,
       failures,
     };
+  }
+
+  /**
+   * Refresh project skills installed in `copy` mode from their registries.
+   * Without `force`, copied skills are reported as skipped so local edits are preserved.
+   */
+  async refreshCopiedSkills(
+    options: {
+      registryId?: string;
+      force?: boolean;
+      failedRegistries?: ReadonlySet<string>;
+    } = {},
+  ): Promise<CopiedSkillUpdateResult[]> {
+    const config = await this.configManager.read();
+    if (!config?.skills?.length || !config.environments?.length) {
+      return [];
+    }
+
+    const copiedSkills = config.skills.filter(
+      (skill) =>
+        skill.mode === "copy" && (!options.registryId || skill.registry === options.registryId),
+    );
+    if (copiedSkills.length === 0) {
+      return [];
+    }
+
+    if (!options.force) {
+      return copiedSkills.map((skill) => ({
+        skillName: skill.name,
+        registryId: skill.registry,
+        status: "preserved",
+      }));
+    }
+
+    const { targets } = resolveInstallationTargets(config.environments);
+    const uniqueTargets = [...new Set(targets)];
+    const results: CopiedSkillUpdateResult[] = [];
+
+    for (const skill of copiedSkills) {
+      if (options.failedRegistries?.has(skill.registry)) {
+        results.push({
+          skillName: skill.name,
+          registryId: skill.registry,
+          status: "skipped",
+          message: "registry update failed",
+        });
+        continue;
+      }
+
+      try {
+        validateRegistryId(skill.registry);
+        validateSkillName(skill.name);
+        const { repoPath, isLocal } = await this.prepareInstallableRegistry(skill.registry);
+        const skillPath = isLocal
+          ? await resolveContainedSkill(skill.registry, repoPath, skill.name)
+          : await this.resolveInstallableSkillPath(repoPath, skill.registry, skill.name);
+
+        const updatedTargets: string[] = [];
+        for (const targetDir of uniqueTargets) {
+          const targetPath = path.join(process.cwd(), targetDir, skill.name);
+          await fs.remove(targetPath);
+          await fs.ensureDir(path.dirname(targetPath));
+          await installSkillFolder(skillPath, targetPath, "copy");
+          updatedTargets.push(`${targetDir}/${skill.name}`);
+        }
+
+        results.push({
+          skillName: skill.name,
+          registryId: skill.registry,
+          status: "updated",
+          targets: updatedTargets,
+        });
+      } catch (error: unknown) {
+        results.push({
+          skillName: skill.name,
+          registryId: skill.registry,
+          status: "error",
+          message: getErrorMessage(error),
+        });
+      }
+    }
+
+    return results;
   }
 
   /**

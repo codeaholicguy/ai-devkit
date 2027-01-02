@@ -211,13 +211,19 @@ export function registerSkillCommand(program: Command): void {
     .description(
       "Update skills from registries (e.g., ai-devkit skill update or ai-devkit skill update anthropic/skills)",
     )
+    .option("-f, --force", "Overwrite locally copied project skills with updated versions")
     .action(
-      withErrorHandler("update skills", async (registryId?: string) => {
-        const configManager = new ConfigManager();
-        const skillService = new SkillService(configManager);
+      withErrorHandler(
+        "update skills",
+        async (registryId: string | undefined, options: { force?: boolean }) => {
+          const configManager = new ConfigManager();
+          const skillService = new SkillService(configManager);
 
-        renderUpdateSummary(await skillService.updateSkills(registryId));
-      }),
+          renderUpdateSummary(
+            await skillService.updateSkills(registryId, { force: options.force }),
+          );
+        },
+      ),
     );
 
   skillCommand

@@ -64,3 +64,16 @@ export interface AddSkillRegistryCommandOptions {
 export interface RemoveSkillRegistryCommandOptions {
   global?: boolean;
 }
+
+export interface UpdateSkillsOptions {
+  /** Overwrite locally copied project skills (`mode: "copy"`) from updated registries. */
+  force?: boolean;
+}
+
+export interface CopiedSkillUpdateResult {
+  skillName: string;
+  registryId: string;
+  status: "updated" | "preserved" | "skipped" | "error";
+  targets?: string[];
+  message?: string;
+}

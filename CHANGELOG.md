@@ -5,6 +5,10 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+- Added `-f, --force` to `ai-devkit skill update` to overwrite locally copied project skills (`mode: "copy"`) from updated registries, and warn when copied skills are skipped without `--force`.
+
 ## [0.78.0] - 2026-11-24
 
 - [3afb3fc4](https://github.com/codeaholicguy/ai-devkit/pull/458) Agent groups are now managed by devkitd in `daemon.db`: new `group.*` RPCs, CLI routing through the daemon, and a one-time import with an ownership fence.

@@ -1234,4 +1234,220 @@ describe("SkillService", () => {
       expect(mockedFs.realpath).not.toHaveBeenCalled();
     });
   });
+
+  describe("updateSkills copied project skills", () => {
+    const registryId = "vaduc079/skills";
+    const otherRegistryId = "other/skills";
+    const cachedRepoPath = path.join(os.homedir(), ".ai-devkit", "skills", registryId);
+    const otherCachedRepoPath = path.join(os.homedir(), ".ai-devkit", "skills", otherRegistryId);
+
+    beforeEach(() => {
+      mockFetch({ registries: {} });
+      mockConfigManager.getSkillRegistries.mockResolvedValue({
+        [registryId]: "git@github.com:vaduc079/skills.git",
+        [otherRegistryId]: "git@github.com:other/skills.git",
+      });
+      mockedGitUtil.isGitRepository.mockResolvedValue(true);
+      mockedGitUtil.pullRepository.mockResolvedValue(undefined);
+      (mockedFs.ensureDir as any).mockResolvedValue(undefined);
+      (mockedFs.remove as any).mockResolvedValue(undefined);
+      (mockedFs.copy as any).mockResolvedValue(undefined);
+      (mockedFs.pathExists as any).mockResolvedValue(true);
+      (mockedFs.readdir as any)
+        .mockResolvedValueOnce([
+          { name: "vaduc079", isDirectory: () => true },
+          { name: "other", isDirectory: () => true },
+        ])
+        .mockResolvedValueOnce([{ name: "skills", isDirectory: () => true }])
+        .mockResolvedValueOnce([{ name: "skills", isDirectory: () => true }]);
+    });
+
+    it("preserves copied skills and reports them as preserved when force is not set", async () => {
+      mockConfigManager.read.mockResolvedValue({
+        environments: ["antigravity-cli"],
+        skills: [
+          { registry: registryId, name: "catch-up", mode: "copy" },
+          { registry: registryId, name: "linked-skill" },
+        ],
+      } as any);
+
+      const summary = await skillManager.updateSkills();
+
+      expect(summary.copiedSkills).toEqual([
+        {
+          skillName: "catch-up",
+          registryId,
+          status: "preserved",
+        },
+      ]);
+      expect(mockedFs.remove).not.toHaveBeenCalled();
+      expect(mockedFs.copy).not.toHaveBeenCalled();
+    });
+
+    it("overwrites copied skills across deduplicated target paths with --force without redundant pulls", async () => {
+      mockConfigManager.read.mockResolvedValue({
+        environments: ["antigravity-cli", "antigravity-cli", "claude"],
+        skills: [
+          { registry: registryId, name: "catch-up", mode: "copy" },
+          { registry: registryId, name: "linked-skill", mode: "link" },
+        ],
+      } as any);
+
+      const summary = await skillManager.updateSkills(undefined, { force: true });
+
+      const agentsTarget = path.join(process.cwd(), ".agents/skills", "catch-up");
+      const claudeTarget = path.join(process.cwd(), ".claude/skills", "catch-up");
+      const sourcePath = path.join(cachedRepoPath, "skills", "catch-up");
+
+      expect(summary.copiedSkills).toEqual([
+        {
+          skillName: "catch-up",
+          registryId,
+          status: "updated",
+          targets: [".agents/skills/catch-up", ".claude/skills/catch-up"],
+        },
+      ]);
+      expect(mockedGitUtil.pullRepository).toHaveBeenCalledTimes(2);
+      expect(mockedFs.remove).toHaveBeenCalledTimes(2);
+      expect(mockedFs.remove).toHaveBeenCalledWith(agentsTarget);
+      expect(mockedFs.remove).toHaveBeenCalledWith(claudeTarget);
+      expect(mockedFs.copy).toHaveBeenCalledTimes(2);
+      expect(mockedFs.copy).toHaveBeenCalledWith(sourcePath, agentsTarget, { dereference: true });
+      expect(mockedFs.copy).toHaveBeenCalledWith(sourcePath, claudeTarget, { dereference: true });
+    });
+
+    it("filters copied skills by registryId when provided", async () => {
+      mockConfigManager.read.mockResolvedValue({
+        environments: ["claude"],
+        skills: [
+          { registry: registryId, name: "catch-up", mode: "copy" },
+          { registry: otherRegistryId, name: "other-skill", mode: "copy" },
+        ],
+      } as any);
+
+      const summary = await skillManager.updateSkills(registryId, { force: true });
+
+      expect(summary.copiedSkills).toEqual([
+        {
+          skillName: "catch-up",
+          registryId,
+          status: "updated",
+          targets: [".claude/skills/catch-up"],
+        },
+      ]);
+      expect(mockedGitUtil.pullRepository).toHaveBeenCalledTimes(1);
+      expect(mockedGitUtil.pullRepository).toHaveBeenCalledWith(cachedRepoPath);
+      expect(mockedFs.copy).toHaveBeenCalledTimes(1);
+    });
+
+    it("skips copied skills whose registry failed to pull", async () => {
+      mockedGitUtil.pullRepository
+        .mockRejectedValueOnce(new Error("network down"))
+        .mockResolvedValueOnce(undefined);
+      mockConfigManager.read.mockResolvedValue({
+        environments: ["claude"],
+        skills: [
+          { registry: registryId, name: "catch-up", mode: "copy" },
+          { registry: otherRegistryId, name: "other-skill", mode: "copy" },
+        ],
+      } as any);
+
+      const summary = await skillManager.updateSkills(undefined, { force: true });
+
+      expect(summary.copiedSkills).toEqual([
+        {
+          skillName: "catch-up",
+          registryId,
+          status: "skipped",
+          message: "registry update failed",
+        },
+        {
+          skillName: "other-skill",
+          registryId: otherRegistryId,
+          status: "updated",
+          targets: [".claude/skills/other-skill"],
+        },
+      ]);
+      expect(mockedFs.copy).toHaveBeenCalledTimes(1);
+      expect(mockedFs.copy).toHaveBeenCalledWith(
+        path.join(otherCachedRepoPath, "skills", "other-skill"),
+        path.join(process.cwd(), ".claude/skills", "other-skill"),
+        { dereference: true },
+      );
+    });
+
+    it("preserves existing local copy and records an error when a copied skill is missing upstream", async () => {
+      (mockedFs.pathExists as any).mockImplementation((checkPath: string) =>
+        Promise.resolve(!checkPath.includes("removed-skill")),
+      );
+      mockConfigManager.read.mockResolvedValue({
+        environments: ["claude"],
+        skills: [
+          { registry: registryId, name: "removed-skill", mode: "copy" },
+          { registry: registryId, name: "catch-up", mode: "copy" },
+        ],
+      } as any);
+
+      const summary = await skillManager.updateSkills(registryId, { force: true });
+
+      expect(summary.copiedSkills).toEqual([
+        {
+          skillName: "removed-skill",
+          registryId,
+          status: "error",
+          message: expect.stringContaining('Skill "removed-skill" not found'),
+        },
+        {
+          skillName: "catch-up",
+          registryId,
+          status: "updated",
+          targets: [".claude/skills/catch-up"],
+        },
+      ]);
+      expect(mockedFs.remove).not.toHaveBeenCalledWith(
+        path.join(process.cwd(), ".claude/skills", "removed-skill"),
+      );
+      expect(mockedFs.remove).toHaveBeenCalledWith(
+        path.join(process.cwd(), ".claude/skills", "catch-up"),
+      );
+    });
+
+    it("refreshes copied skills from a local file:// registry with --force", async () => {
+      const localRegistryId = "local/my-skills";
+      const localPath = "/tmp/my-local-skills";
+      mockConfigManager.getSkillRegistries.mockResolvedValue({
+        [localRegistryId]: `file://${localPath}`,
+      });
+      mockConfigManager.read.mockResolvedValue({
+        environments: ["claude"],
+        skills: [{ registry: localRegistryId, name: "local-skill", mode: "copy" }],
+      } as any);
+      (mockedFs.realpath as any).mockImplementation(async (checkedPath: string) => checkedPath);
+      (mockedFs.stat as any).mockResolvedValue({ isDirectory: () => true });
+      (mockedFs.opendir as any).mockResolvedValue({
+        async *[Symbol.asyncIterator]() {
+          yield { name: "local-skill", isDirectory: () => true, isSymbolicLink: () => false };
+        },
+      });
+      (mockedFs.readdir as any).mockReset();
+      (mockedFs.readdir as any).mockResolvedValue([]);
+
+      const summary = await skillManager.updateSkills(localRegistryId, { force: true });
+
+      expect(summary.copiedSkills).toEqual([
+        {
+          skillName: "local-skill",
+          registryId: localRegistryId,
+          status: "updated",
+          targets: [".claude/skills/local-skill"],
+        },
+      ]);
+      expect(mockedFs.copy).toHaveBeenCalledWith(
+        path.join(localPath, "skills", "local-skill"),
+        path.join(process.cwd(), ".claude/skills", "local-skill"),
+        { dereference: true },
+      );
+      expect(mockedGitUtil.pullRepository).not.toHaveBeenCalled();
+    });
+  });
 });

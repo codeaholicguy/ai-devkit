@@ -13,6 +13,7 @@ import type {
   RemoveSkillRegistryCommandOptions,
   SkillInstallResult,
   SkillRemoveResult,
+  UpdateSkillsOptions,
 } from "./skill.types.js";
 import type { SkillEntry } from "./index/skill-index.service.js";
 import type { SkillRegistryAddStatus } from "./registry/skill-registry-source.js";
@@ -86,8 +87,23 @@ export class SkillService {
     return scope;
   }
 
-  updateSkills(registryId?: string): Promise<UpdateSummary> {
-    return this.registry.updateSkills(registryId);
+  async updateSkills(
+    registryId?: string,
+    options: UpdateSkillsOptions = {},
+  ): Promise<UpdateSummary> {
+    const summary = await this.registry.updateSkills(registryId);
+    const failedRegistries = new Set(
+      summary.results
+        .filter((result) => result.status === "error")
+        .map((result) => result.registryId),
+    );
+    const copiedSkills = await this.installer.refreshCopiedSkills({
+      registryId,
+      force: options.force,
+      failedRegistries,
+    });
+
+    return copiedSkills.length > 0 ? { ...summary, copiedSkills } : summary;
   }
 
   findSkills(keyword: string, options?: { refresh?: boolean }): Promise<SkillEntry[]> {
